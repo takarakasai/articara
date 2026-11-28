@@ -14,7 +14,7 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive # models/unitree_go2 (go2.misa + meshes)
       - uses: dtolnay/rust-toolchain@master
@@ -25,7 +25,7 @@ jobs:
           shared-key: ci
       - name: Cache MuJoCo
         id: cache-mujoco
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.mujoco
           key: mujoco-3.8.0-linux-x86_64
@@ -52,7 +52,7 @@ jobs:
   test-mujoco:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@master
@@ -63,7 +63,7 @@ jobs:
           shared-key: ci
       - name: Cache MuJoCo
         id: cache-mujoco
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.mujoco
           key: mujoco-3.8.0-linux-x86_64
@@ -86,7 +86,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@master
@@ -99,7 +99,7 @@ jobs:
           shared-key: ci
       - name: Cache MuJoCo
         id: cache-mujoco
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.mujoco
           key: mujoco-3.8.0-linux-x86_64
@@ -111,7 +111,7 @@ jobs:
             | tar -xz -C ~/.mujoco
       - name: Measure coverage
         run: cargo xtask llvm-cov --locked --features mujoco --lcov --output-path lcov.info
-      - uses: codecov/codecov-action@v5
+      - uses: codecov/codecov-action@v7
         with:
           files: lcov.info
           use_oidc: true
