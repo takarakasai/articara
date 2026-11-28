@@ -1,0 +1,16 @@
+x none ax 0: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x none ax 0.4: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x none ax 0.8: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x 0.10 ax 0: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x 0.10 ax 0.4: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x 0.10 ax 0.8: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x 0 ax 0: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x 0 ax 0.4: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x 0 ax 0.8: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x -0.10 ax 0: stride 0.072: 16  stride 0.096: 16  stride 0.12: 10  total 42
+x -0.10 ax 0.4: stride 0.072: 14  stride 0.096: 16  stride 0.12: 16  total 46
+x -0.10 ax 0.8: stride 0.072: 16  stride 0.096: 16  stride 0.12: 16  total 48
+x -0.20 ax 0: stride 0.072: 7  stride 0.096: 5  stride 0.12: 6  total 18
+x -0.20 ax 0.4: stride 0.072: 4  stride 0.096: 7  stride 0.12: 5  total 16
+x -0.20 ax 0.8: stride 0.072: 3  stride 0.096: 6  stride 0.12: 7  total 16
+DONE

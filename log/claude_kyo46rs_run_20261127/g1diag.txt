@@ -1,0 +1,6 @@
+base: stride 0.072: 7  stride 0.096: 5  stride 0.12: 6  total 18
+norp: stride 0.072: 0  stride 0.096: 0  stride 0.12: 0  total 0
+cbm26: stride 0.072: 16  stride 0.096: 14  stride 0.12: 14  total 44
+cbp26: stride 0.072: 0  stride 0.096: 0  stride 0.12: 0  total 0
+cbm26a8: stride 0.072: 12  stride 0.096: 11  stride 0.12: 12  total 35
+DONE
