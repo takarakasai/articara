@@ -1,6 +1,13 @@
 //! Tune namiashi's `jump` for the real robot: search crouch depth and
 //! timing for the highest jump that stays within the motors' limits.
 //!
+//! Tuned on the hardware-faithful models `namiashi_3p3_hip.misa` and
+//! `namiashi_3p3_prop.misa` (3.3 kg as built, knee through its 9:14
+//! reduction: 2.33 N·m, 21.5 rad/s — see `rescale_mass.py`), which bracket
+//! where the legs' mass sits; a candidate must pass on **both**, and its
+//! jump counts as the lower of the two. (`namiashi.misa` is the 2.4 kg CAD
+//! export with a too-fast knee, so it isn't used.)
+//!
 //! Every candidate is a sequence `crouch → extend → tuck → land` built from
 //! the fixture's own poses (scaled), run headless in MuJoCo on the ground
 //! with the motors' torque limits enforced (`articara::motion_sim`). A
@@ -13,12 +20,16 @@
 //! the tallest of all. The winner is then swept over friction, gains,
 //! motor torque and pushes (scaled to the robot's weight).
 //!
+//! Two results: `jump_hw` (tracking ≤ 10°) and `jump_hw_high` (tracking
+//! ≤ 20° — the push-off saturating the motors, which is normal on hardware,
+//! traded for height).
+//!
 //! ```bash
 //! cargo xtask run --features mujoco --example jump_tune -- [--write]
 //! ```
 //!
-//! `--write` adds the winner to the fixture as sequence `jump_hw` (poses
-//! `jump_hw_*`), leaving the original `jump` untouched.
+//! `--write` puts both sequences (poses `<sequence>_*`) into the two 3.3 kg
+//! fixtures, replacing earlier ones, and leaves the original `jump` alone.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -153,14 +164,11 @@ fn collision_min_z(model: &RobotModel) -> f64 {
 struct Score {
     /// Peak clearance of the robot's lowest point above the ground (m).
     rise: f64,
-    /// Time with clearance above 3 mm (s).
-    flight: f64,
     plan_issues: usize,
-    verdict: Vec<String>,
     summary: RunSummary,
 }
 
-fn evaluate(model: &RobotModel, seq: &Sequence, start: &[f64], criteria: &Criteria, cond: &RunConditions) -> Result<Score, String> {
+fn evaluate(model: &RobotModel, seq: &Sequence, start: &[f64], cond: &RunConditions) -> Result<Score, String> {
     let plan = Trajectory::from_sequence(model, seq, start)?;
     let plan_issues = motion::check(model, &motion::sample_series(model, &plan, 0.005)).len();
     let run = simulate(model, seq, start, cond, "c")?;
@@ -179,9 +187,7 @@ fn evaluate(model: &RobotModel, seq: &Sequence, start: &[f64], criteria: &Criter
     }
     let ground = clearance.first().map_or(0.0, |c| c.1);
     let rise = clearance.iter().map(|c| c.1 - ground).fold(0.0, f64::max);
-    let dt = clearance.get(1).map_or(0.0, |c| c.0) - clearance.first().map_or(0.0, |c| c.0);
-    let flight = clearance.iter().filter(|c| c.1 - ground > 0.003).count() as f64 * dt;
-    Ok(Score { rise, flight, plan_issues, verdict: summary.verdict(criteria), summary })
+    Ok(Score { rise, plan_issues, summary })
 }
 
 fn kind_name(k: InterpolationKind) -> &'static str {
@@ -192,36 +198,149 @@ fn kind_name(k: InterpolationKind) -> &'static str {
     }
 }
 
+/// The hardware-faithful models: same robot, the legs' mass placed two ways.
+const MODELS: [&str; 2] = ["namiashi_3p3_hip", "namiashi_3p3_prop"];
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/namiashi/{name}.misa"))
+}
+
+/// Scores of one sequence on every model.
+struct Multi {
+    scores: Vec<Score>,
+}
+
+impl Multi {
+    /// Clearance it reaches on all models.
+    fn rise(&self) -> f64 {
+        self.scores.iter().map(|s| s.rise).fold(f64::INFINITY, f64::min)
+    }
+    fn plan_issues(&self) -> usize {
+        self.scores.iter().map(|s| s.plan_issues).max().unwrap_or(0)
+    }
+    fn passes(&self, criteria: &Criteria) -> bool {
+        self.plan_issues() == 0 && self.scores.iter().all(|s| s.summary.verdict(criteria).is_empty())
+    }
+    fn worst_tracking(&self) -> f64 {
+        self.scores.iter().filter_map(|s| s.summary.tracking.first().map(|t| t.1)).fold(0.0, f64::max)
+    }
+    fn why(&self, criteria: &Criteria) -> String {
+        let mut parts = Vec::new();
+        if self.plan_issues() > 0 {
+            parts.push(format!("{} plan issue(s)", self.plan_issues()));
+        }
+        for (m, s) in MODELS.iter().zip(&self.scores) {
+            let v = s.summary.verdict(criteria);
+            if !v.is_empty() {
+                parts.push(format!("{}: {}", m.trim_start_matches("namiashi_3p3_"), v.join("; ")));
+            }
+        }
+        if parts.is_empty() { "ok".into() } else { parts.join(" | ") }
+    }
+}
+
+fn evaluate_all(models: &[RobotModel], poses: &[NamedPose], seq: &Sequence, cond: &RunConditions) -> Result<Multi, String> {
+    let scores = models
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            m.poses.retain(|p| !poses.iter().any(|q| q.name == p.name));
+            m.poses.extend(poses.iter().cloned());
+            let start = m.joint_positions.clone();
+            evaluate(&m, seq, &start, cond)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Multi { scores })
+}
+
+/// Remove a sequence and its `<name>_*` poses from `.misa` text.
+fn strip_sequence(text: &str, name: &str) -> String {
+    let mut out = String::new();
+    let mut skip = false;
+    let mut block = String::new();
+    let flush = |block: &mut String, out: &mut String, skip: bool| {
+        if !skip {
+            out.push_str(block);
+        }
+        block.clear();
+    };
+    let pose_prefix = format!("name = \"{name}_");
+    let seq_name = format!("name = \"{name}\"");
+    let mut in_seq = false;
+    for line in text.split_inclusive('\n') {
+        let header = line.starts_with("[[") || (line.starts_with('[') && !line.starts_with("[pose.angles]") && !line.starts_with("[[sequence.steps]]"));
+        if line.starts_with("[[sequence.steps]]") {
+            // Steps belong to the sequence above them.
+            block.push_str(line);
+            continue;
+        }
+        if header && !line.starts_with("[pose.angles]") {
+            flush(&mut block, &mut out, skip);
+            skip = false;
+            in_seq = line.starts_with("[[sequence]]");
+        }
+        block.push_str(line);
+        let t = line.trim();
+        if t.starts_with(&pose_prefix) || (in_seq && t == seq_name) {
+            skip = true;
+        }
+    }
+    flush(&mut block, &mut out, skip);
+    out
+}
+
+/// Insert poses + sequence before `[home]` (text edit, so the rest of the
+/// file stays byte-identical).
+fn insert_sequence(text: &str, poses: &[NamedPose], seq: &Sequence) -> Result<String, String> {
+    let kind = |k: InterpolationKind| format!("{k:?}");
+    let mut pose_block = String::new();
+    for p in poses {
+        pose_block.push_str(&format!("[[pose]]\nname = \"{}\"\nduration = {:?}\nkind = \"{}\"\n\n[pose.angles]\n", p.name, p.duration, kind(p.kind)));
+        for (j, q) in &p.angles {
+            pose_block.push_str(&format!("{j} = {q:?}\n"));
+        }
+        pose_block.push('\n');
+    }
+    let mut seq_block = format!("[[sequence]]\nname = \"{}\"\n\n", seq.name);
+    for st in &seq.steps {
+        seq_block.push_str(&format!(
+            "[[sequence.steps]]\npose_name = \"{}\"\nduration = {:?}\nkind = \"{}\"\n\n",
+            st.pose_name, st.duration, kind(st.kind)
+        ));
+    }
+    let at_seq = text.find("[[sequence]]").ok_or("no [[sequence]] in the fixture")?;
+    let at_home = text.find("[home]").ok_or("no [home] in the fixture")?;
+    Ok(format!("{}{pose_block}{}{seq_block}{}", &text[..at_seq], &text[at_seq..at_home], &text[at_home..]))
+}
+
 fn main() -> Result<(), String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/namiashi/namiashi.misa");
-    let model = RobotModel::from_misa(&path)?;
-    let start = model.joint_positions.clone();
-    let criteria = Criteria::default();
+    let models: Vec<RobotModel> = MODELS.iter().map(|m| RobotModel::from_misa(&fixture(m))).collect::<Result<_, _>>()?;
+    let strict = Criteria::default();
+    let loose = Criteria { max_tracking: 20f64.to_radians(), ..strict.clone() };
     let nominal = RunConditions::default();
 
-    // Baseline: the original sequence.
-    let jump = model.sequences.iter().find(|s| s.name == "jump").ok_or("no 'jump'")?.clone();
-    let base = evaluate(&model, &jump, &start, &criteria, &nominal)?;
-    println!(
-        "original jump: clearance {:.1} mm, flight {:.0} ms, plan issues {}, verdict {:?}",
-        base.rise * 1e3,
-        base.flight * 1e3,
-        base.plan_issues,
-        base.verdict
-    );
+    // Baselines on the real robot: the original jump, and the earlier
+    // jump_hw that was tuned on the 2.4 kg CAD model.
+    let jump = models[0].sequences.iter().find(|s| s.name == "jump").ok_or("no 'jump'")?.clone();
+    let base = evaluate_all(&models, &[], &jump, &nominal)?;
+    println!("original jump on the 3.3 kg models: clearance {:.1} mm — {}", base.rise() * 1e3, base.why(&strict));
+    let cad = RobotModel::from_misa(&fixture("namiashi"))?;
+    if let Some(old) = cad.sequences.iter().find(|s| s.name == "jump_hw") {
+        let poses: Vec<NamedPose> = cad.poses.iter().filter(|p| p.name.starts_with("jump_hw_")).cloned().collect();
+        let r = evaluate_all(&models, &poses, old, &nominal)?;
+        println!("jump_hw tuned on the CAD model, on the 3.3 kg models: clearance {:.1} mm — {}", r.rise() * 1e3, r.why(&strict));
+    }
 
     let mut results = Vec::new();
-    for crouch in [0.55, 0.7, 0.85] {
+    for crouch in [0.4, 0.55, 0.7, 0.85] {
         for t_hold in [0.0, 0.3] {
             for extend in [0.23, 0.12, 0.05] {
                 for t_extend in [0.1, 0.15, 0.2, 0.3] {
                     for extend_kind in [InterpolationKind::Linear, InterpolationKind::CubicSmooth] {
                         for tuck in [0.5, 0.75] {
                             let c = Candidate { crouch, t_crouch: 0.6, t_hold, t_extend, extend_kind, extend, tuck };
-                            let (poses, seq) = build(&model, &c, "cand");
-                            let mut m = model.clone();
-                            m.poses.extend(poses);
-                            match evaluate(&m, &seq, &start, &criteria, &nominal) {
+                            let (poses, seq) = build(&models[0], &c, "cand");
+                            match evaluate_all(&models, &poses, &seq, &nominal) {
                                 Ok(s) => results.push((c, s)),
                                 Err(e) => eprintln!("{c:?}: {e}"),
                             }
@@ -231,56 +350,7 @@ fn main() -> Result<(), String> {
             }
         }
     }
-    let feasible = |s: &Score| s.plan_issues == 0 && s.verdict.is_empty();
-    let n_ok = results.iter().filter(|(_, s)| feasible(s)).count();
-    println!("{} candidates, {} feasible", results.len(), n_ok);
-    results.sort_by(|a, b| (feasible(&b.1), b.1.rise).partial_cmp(&(feasible(&a.1), a.1.rise)).unwrap());
-    println!("  crouch  hold   ext  t_ext kind tuck | clear mm  air ms  plan  track°  tilt°  τ/max  verdict");
-    for (c, s) in results.iter().take(12) {
-        println!(
-            "  {:5.2} {:5.2} {:5.2} {:6.2} {:>4} {:4.2} | {:8.1} {:7.0} {:5} {:7.1} {:6.1} {:6.2}  {}",
-            c.crouch,
-            c.t_hold,
-            c.extend,
-            c.t_extend,
-            kind_name(c.extend_kind),
-            c.tuck,
-            s.rise * 1e3,
-            s.flight * 1e3,
-            s.plan_issues,
-            s.summary.tracking.first().map_or(0.0, |t| t.1.to_degrees()),
-            s.summary.max_tilt.unwrap_or(0.0).to_degrees(),
-            s.summary.worst_torque.map_or(0.0, |t| t.1),
-            if s.verdict.is_empty() { "ok".to_string() } else { s.verdict.join("; ") }
-        );
-    }
-    // For reference: what a looser tracking bound (saturating during the
-    // push-off is normal on hardware) would allow.
-    let loose = Criteria { max_tracking: 20f64.to_radians(), ..criteria.clone() };
-    if let Some((c, s)) = results
-        .iter()
-        .filter(|(_, s)| s.plan_issues == 0 && s.summary.verdict(&loose).is_empty())
-        .max_by(|a, b| a.1.rise.total_cmp(&b.1.rise))
-    {
-        println!(
-            "with tracking ≤ 20°: clearance {:.1} mm, tracking {:.1}° ({c:?})",
-            s.rise * 1e3,
-            s.summary.tracking.first().map_or(0.0, |t| t.1.to_degrees())
-        );
-    }
-    // Best infeasible jump too, to show what the limits cost.
-    if let Some((c, s)) = results.iter().filter(|(_, s)| !feasible(s)).max_by(|a, b| a.1.rise.total_cmp(&b.1.rise)) {
-        println!(
-            "highest infeasible: clearance {:.1} mm ({c:?}): plan issues {}, {:?}",
-            s.rise * 1e3,
-            s.plan_issues,
-            s.verdict
-        );
-    }
-
-    // Robustness decides among the best few: sweep the 8 highest feasible
-    // candidates and keep the one passing most conditions (then highest).
-    let weight = model.links.iter().map(|l| l.inertial.mass).sum::<f64>() * 9.80665;
+    let weight = models[0].links.iter().map(|l| l.inertial.mass).sum::<f64>() * 9.80665;
     let axes = [
         SweepAxis::GroundFriction(vec![0.4, 1.0]),
         SweepAxis::KpScale(vec![0.7, 1.4]),
@@ -288,82 +358,96 @@ fn main() -> Result<(), String> {
         SweepAxis::DampingScale(vec![0.0, 3.0]),
         SweepAxis::EffortScale(vec![0.8, 0.9]),
         // 0.2 and 0.4 × body weight for 0.1 s, mid-crouch.
-        SweepAxis::Push {
-            magnitudes: vec![0.2 * weight, 0.4 * weight],
-            direction: [1.0, 0.0, 0.0],
-            at: 0.3,
-            duration: 0.1,
-        },
+        SweepAxis::Push { magnitudes: vec![0.2 * weight, 0.4 * weight], direction: [1.0, 0.0, 0.0], at: 0.3, duration: 0.1 },
     ];
     let conds = one_at_a_time(&nominal, &axes);
-    println!("sweeping the top candidates over {} conditions:", conds.len());
-    let mut ranked = Vec::new();
-    for (c, s) in results.iter().filter(|(_, s)| feasible(s)).take(8) {
-        let (poses, seq) = build(&model, c, "jump_hw");
-        let mut m = model.clone();
-        m.poses.extend(poses);
-        let mut lines = Vec::new();
-        let mut pass = 0;
-        for cond in &conds {
-            let r = evaluate(&m, &seq, &start, &criteria, cond)?;
-            pass += r.verdict.is_empty() as usize;
-            lines.push(format!(
-                "    {:<45} clearance {:5.1} mm  {}",
-                cond.label(),
-                r.rise * 1e3,
-                if r.verdict.is_empty() { "✔".to_string() } else { format!("✖ {}", r.verdict.join("; ")) }
-            ));
+
+    let mut chosen = Vec::new();
+    for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose)] {
+        let mut ok: Vec<&(Candidate, Multi)> = results.iter().filter(|(_, m)| m.passes(criteria)).collect();
+        ok.sort_by(|a, b| b.1.rise().total_cmp(&a.1.rise()));
+        println!(
+            "\n{name}: tracking ≤ {:.0}° — {} of {} candidates pass on both models",
+            criteria.max_tracking.to_degrees(),
+            ok.len(),
+            results.len()
+        );
+        println!("  crouch  hold   ext  t_ext kind tuck | clear mm (hip/prop)  track°");
+        for (c, m) in ok.iter().take(6) {
+            println!(
+                "  {:5.2} {:5.2} {:5.2} {:6.2} {:>4} {:4.2} | {:6.1} ({:.1}/{:.1}) {:7.1}",
+                c.crouch,
+                c.t_hold,
+                c.extend,
+                c.t_extend,
+                kind_name(c.extend_kind),
+                c.tuck,
+                m.rise() * 1e3,
+                m.scores[0].rise * 1e3,
+                m.scores[1].rise * 1e3,
+                m.worst_tracking().to_degrees()
+            );
         }
-        println!("  {pass:2}/{} pass, clearance {:5.1} mm: {c:?}", conds.len(), s.rise * 1e3);
-        ranked.push((pass, s.rise, c.clone(), lines));
-    }
-    ranked.sort_by(|a, b| (b.0, b.1).partial_cmp(&(a.0, a.1)).unwrap());
-    let Some((pass, rise, best, lines)) = ranked.into_iter().next() else {
-        return Err("no feasible candidate".into());
-    };
-    println!("chosen ({pass}/{} pass, clearance {:.1} mm): {best:?}", conds.len(), rise * 1e3);
-    for l in lines {
-        println!("{l}");
-    }
-    let (poses, seq) = build(&model, &best, "jump_hw");
-    for st in &seq.steps {
-        println!("  step {:<16} {:.3} s {:?}", st.pose_name, st.duration, st.kind);
+        // Robustness decides among the 6 highest: conditions × both models.
+        let mut ranked = Vec::new();
+        for (c, m) in ok.iter().take(6) {
+            let (poses, seq) = build(&models[0], c, name);
+            let mut pass = 0;
+            let mut lines = Vec::new();
+            for cond in &conds {
+                let r = evaluate_all(&models, &poses, &seq, cond)?;
+                let ok = r.scores.iter().all(|s| s.summary.verdict(criteria).is_empty());
+                pass += ok as usize;
+                lines.push(format!(
+                    "    {:<45} clearance {:5.1} mm  {}",
+                    cond.label(),
+                    r.rise() * 1e3,
+                    if ok { "✔".to_string() } else { format!("✖ {}", r.why(criteria)) }
+                ));
+            }
+            ranked.push((pass, m.rise(), c.clone(), lines));
+        }
+        ranked.sort_by(|a, b| (b.0, b.1).partial_cmp(&(a.0, a.1)).unwrap());
+        let Some((pass, rise, best, lines)) = ranked.into_iter().next() else {
+            println!("  none feasible");
+            continue;
+        };
+        println!("  chosen ({pass}/{} conditions pass on both models, clearance {:.1} mm): {best:?}", conds.len(), rise * 1e3);
+        for l in lines {
+            println!("{l}");
+        }
+        let (poses, seq) = build(&models[0], &best, name);
+        for st in &seq.steps {
+            println!("    step {:<22} {:.3} s {:?}", st.pose_name, st.duration, st.kind);
+        }
+        chosen.push((poses, seq));
     }
 
     if std::env::args().any(|a| a == "--write") {
-        // Insert as text so the rest of the fixture stays byte-identical
-        // (a full `save_as_misa` would reformat and reorder the file).
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        if text.contains("\"jump_hw") {
-            return Err("the fixture already has jump_hw; remove it first".into());
-        }
-        let kind = |k: InterpolationKind| format!("{k:?}");
-        let mut pose_block = String::new();
-        for p in &poses {
-            pose_block.push_str(&format!("[[pose]]\nname = \"{}\"\nduration = {:?}\nkind = \"{}\"\n\n[pose.angles]\n", p.name, p.duration, kind(p.kind)));
-            for (j, q) in &p.angles {
-                pose_block.push_str(&format!("{j} = {q:?}\n"));
+        for m in MODELS {
+            let path = fixture(m);
+            let mut text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            for (poses, seq) in &chosen {
+                text = strip_sequence(&text, &seq.name);
+                text = insert_sequence(&text, poses, seq)?;
             }
-            pose_block.push('\n');
-        }
-        let mut seq_block = format!("[[sequence]]\nname = \"{}\"\n\n", seq.name);
-        for st in &seq.steps {
-            seq_block.push_str(&format!(
-                "[[sequence.steps]]\npose_name = \"{}\"\nduration = {:?}\nkind = \"{}\"\n\n",
-                st.pose_name, st.duration, kind(st.kind)
-            ));
-        }
-        let at_seq = text.find("[[sequence]]").ok_or("no [[sequence]] in the fixture")?;
-        let at_home = text.find("[home]").ok_or("no [home] in the fixture")?;
-        let out = format!("{}{pose_block}{}{seq_block}{}", &text[..at_seq], &text[at_seq..at_home], &text[at_home..]);
-        // Must still load, with the new sequence.
-        std::fs::write(&path, &out).map_err(|e| e.to_string())?;
-        let check = RobotModel::from_misa(&path)?;
-        if !check.sequences.iter().any(|s| s.name == "jump_hw") {
             std::fs::write(&path, &text).map_err(|e| e.to_string())?;
-            return Err("written fixture lost jump_hw; restored".into());
+            let check = RobotModel::from_misa(&path)?;
+            for (_, seq) in &chosen {
+                if !check.sequences.iter().any(|s| s.name == seq.name) {
+                    return Err(format!("{}: written file lost {}", path.display(), seq.name));
+                }
+            }
+            println!("wrote {} to {}", chosen.iter().map(|c| c.1.name.as_str()).collect::<Vec<_>>().join(", "), path.display());
         }
-        println!("wrote sequence 'jump_hw' to {}", path.display());
+        // The CAD model's jump_hw was tuned on the wrong robot: drop it.
+        let cad = fixture("namiashi");
+        let text = std::fs::read_to_string(&cad).map_err(|e| e.to_string())?;
+        let stripped = strip_sequence(&text, "jump_hw");
+        if stripped != text {
+            std::fs::write(&cad, stripped).map_err(|e| e.to_string())?;
+            println!("removed jump_hw from {}", cad.display());
+        }
     }
     Ok(())
 }
