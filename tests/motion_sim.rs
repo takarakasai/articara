@@ -132,23 +132,32 @@ fn export_with_recorded_feedforward_from_a_mujoco_run() {
     assert!(rows.iter().all(|r| r[col].abs() <= effort * 1.001));
 }
 
-/// `jump_hw` is `jump` tuned for the real robot by `examples/jump_tune.rs`:
-/// within every joint's range and velocity in plan, and passing the
-/// criteria in a motor-limited MuJoCo run — where the original fails.
+/// `jump_hw` / `jump_hw_high` are `jump` tuned for the real robot by
+/// `examples/jump_tune.rs`, on the 3.3 kg hardware models (both mass
+/// distributions): within every joint's range and velocity in plan, and
+/// passing the criteria (tracking ≤ 10° / ≤ 20°) in a motor-limited MuJoCo
+/// run — where the original fails.
 #[test]
-fn jump_hw_is_feasible_where_jump_is_not() {
-    let model = namiashi();
-    let criteria = articara::motion_run::Criteria::default();
-    let check = |name: &str| {
-        let seq = model.sequences.iter().find(|s| s.name == name).unwrap().clone();
-        let plan = articara::motion::Trajectory::from_sequence(&model, &seq, &model.joint_positions).unwrap();
-        let plan_issues = articara::motion::check(&model, &articara::motion::sample_series(&model, &plan, 0.005)).len();
-        let run = simulate(&model, &seq, &model.joint_positions, &RunConditions::default(), name).unwrap();
-        (plan_issues, RunSummary::new(&model, &run, Some(&plan)).verdict(&criteria))
-    };
-    let (plan_issues, verdict) = check("jump_hw");
-    assert_eq!(plan_issues, 0);
-    assert!(verdict.is_empty(), "{verdict:?}");
-    let (plan_issues, verdict) = check("jump");
-    assert!(plan_issues > 0 && !verdict.is_empty());
+fn jump_hw_is_feasible_on_the_real_robot_where_jump_is_not() {
+    use articara::motion_run::Criteria;
+    for fixture in ["namiashi_3p3_hip.misa", "namiashi_3p3_prop.misa"] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/namiashi").join(fixture);
+        let model = RobotModel::from_misa(&path).unwrap();
+        let check = |name: &str, criteria: &Criteria| {
+            let seq = model.sequences.iter().find(|s| s.name == name).unwrap().clone();
+            let plan = articara::motion::Trajectory::from_sequence(&model, &seq, &model.joint_positions).unwrap();
+            let plan_issues = articara::motion::check(&model, &articara::motion::sample_series(&model, &plan, 0.005)).len();
+            let run = simulate(&model, &seq, &model.joint_positions, &RunConditions::default(), name).unwrap();
+            (plan_issues, RunSummary::new(&model, &run, Some(&plan)).verdict(criteria))
+        };
+        let strict = Criteria::default();
+        let loose = Criteria { max_tracking: 20f64.to_radians(), ..Criteria::default() };
+        for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose)] {
+            let (plan_issues, verdict) = check(name, criteria);
+            assert_eq!(plan_issues, 0, "{fixture} {name}");
+            assert!(verdict.is_empty(), "{fixture} {name}: {verdict:?}");
+        }
+        let (plan_issues, verdict) = check("jump", &strict);
+        assert!(plan_issues > 0 && !verdict.is_empty(), "{fixture}");
+    }
 }
