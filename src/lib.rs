@@ -7,6 +7,10 @@ pub mod collision;
 pub mod dynamics;
 pub mod estimator;
 pub mod format;
+// `policy-sim` exists for the `go2_policy_sim` example; the library itself
+// doesn't call `policy-runtime`, which would otherwise read as unused.
+#[cfg(feature = "policy-sim")]
+use policy_runtime as _;
 pub mod gait;
 pub mod gltf_io;
 pub mod history;

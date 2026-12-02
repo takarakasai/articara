@@ -164,7 +164,6 @@ policy-runtime = { git = "https://github.com/takarakasai/quadruped-gait.git", op
 # MUJOCO_STATIC_LINK_DIR to the MuJoCo lib directory before building.
 mujoco = { package = "mujoco-rs", version = "4.0.1", optional = true }
 nalgebra = "0.34.2"
-parry3d = "0.25"
 rhai = { version = "1", optional = true }
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"], optional = true }
