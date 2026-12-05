@@ -1860,18 +1860,18 @@ duration = 1.0
 kind = "QuinticSmooth"
 
 [pose.angles]
-FL_calf_joint = -1.4300000000000002
+FL_calf_joint = -1.04
 FL_hip_joint = 0.0
-FL_thigh_joint = 0.7150000000000001
-FR_calf_joint = -1.4300000000000002
+FL_thigh_joint = 0.52
+FR_calf_joint = -1.04
 FR_hip_joint = 0.0
-FR_thigh_joint = 0.7150000000000001
-RL_calf_joint = -1.4300000000000002
+FR_thigh_joint = 0.52
+RL_calf_joint = -1.04
 RL_hip_joint = 0.0
-RL_thigh_joint = 0.7150000000000001
-RR_calf_joint = -1.4300000000000002
+RL_thigh_joint = 0.52
+RR_calf_joint = -1.04
 RR_hip_joint = 0.0
-RR_thigh_joint = 0.7150000000000001
+RR_thigh_joint = 0.52
 arm_pitch_joint = 0.0
 
 [[pose]]
@@ -1940,18 +1940,18 @@ duration = 1.0
 kind = "QuinticSmooth"
 
 [pose.angles]
-FL_calf_joint = -1.8199999999999998
+FL_calf_joint = -1.4300000000000002
 FL_hip_joint = 0.0
-FL_thigh_joint = 0.9099999999999999
-FR_calf_joint = -1.8199999999999998
+FL_thigh_joint = 0.7150000000000001
+FR_calf_joint = -1.4300000000000002
 FR_hip_joint = 0.0
-FR_thigh_joint = 0.9099999999999999
-RL_calf_joint = -1.8199999999999998
+FR_thigh_joint = 0.7150000000000001
+RL_calf_joint = -1.4300000000000002
 RL_hip_joint = 0.0
-RL_thigh_joint = 0.9099999999999999
-RR_calf_joint = -1.8199999999999998
+RL_thigh_joint = 0.7150000000000001
+RR_calf_joint = -1.4300000000000002
 RR_hip_joint = 0.0
-RR_thigh_joint = 0.9099999999999999
+RR_thigh_joint = 0.7150000000000001
 arm_pitch_joint = 0.0
 
 [[pose]]
@@ -2047,8 +2047,8 @@ kind = "Linear"
 
 [[sequence.steps]]
 pose_name = "jump_hw_extend"
-duration = 0.2
-kind = "Linear"
+duration = 0.1
+kind = "CubicSmooth"
 
 [[sequence.steps]]
 pose_name = "jump_hw_tuck"
@@ -2070,8 +2070,8 @@ kind = "QuinticSmooth"
 
 [[sequence.steps]]
 pose_name = "jump_hw_high_extend"
-duration = 0.2
-kind = "Linear"
+duration = 0.15
+kind = "CubicSmooth"
 
 [[sequence.steps]]
 pose_name = "jump_hw_high_tuck"

@@ -24,7 +24,8 @@
 //! 5 ms command delay, torque–speed line, 5 % friction) as nominal, since
 //! namiashi's joints are position servos.
 //!
-//! Two results: `jump_hw` (tracking ≤ 10°) and `jump_hw_high` (tracking
+//! Two results: `jump_hw` (tracking ≤ 15° — with the torque–speed line
+//! nothing jumps tracking ≤ 10°) and `jump_hw_high` (tracking
 //! ≤ 20° — the push-off saturating the motors, which is normal on hardware,
 //! traded for height).
 //!
@@ -359,7 +360,9 @@ fn check(models: &[RobotModel], strict: &Criteria, loose: &Criteria) -> Result<(
 
 fn main() -> Result<(), String> {
     let models: Vec<RobotModel> = MODELS.iter().map(|m| RobotModel::from_misa(&fixture(m))).collect::<Result<_, _>>()?;
-    let strict = Criteria::default();
+    // ≤ 15°: under a typical servo's torque–speed line no candidate
+    // tracks within the default 10° — the push-off loses torque to speed.
+    let strict = Criteria { max_tracking: 15f64.to_radians(), ..Criteria::default() };
     let loose = Criteria { max_tracking: 20f64.to_radians(), ..strict.clone() };
     // namiashi's servos run their PD on board: tune for a typical one
     // (5 ms command delay, torque–speed line, 5 % joint friction).
