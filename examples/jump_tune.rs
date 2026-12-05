@@ -20,6 +20,10 @@
 //! the tallest of all. The winner is then swept over friction, gains,
 //! motor torque and pushes (scaled to the robot's weight).
 //!
+//! Runs use a typical servo (`MotorModel::typical_servo`: PD on board,
+//! 5 ms command delay, torque–speed line, 5 % friction) as nominal, since
+//! namiashi's joints are position servos.
+//!
 //! Two results: `jump_hw` (tracking ≤ 10°) and `jump_hw_high` (tracking
 //! ≤ 20° — the push-off saturating the motors, which is normal on hardware,
 //! traded for height).
@@ -357,7 +361,9 @@ fn main() -> Result<(), String> {
     let models: Vec<RobotModel> = MODELS.iter().map(|m| RobotModel::from_misa(&fixture(m))).collect::<Result<_, _>>()?;
     let strict = Criteria::default();
     let loose = Criteria { max_tracking: 20f64.to_radians(), ..strict.clone() };
-    let nominal = RunConditions::default();
+    // namiashi's servos run their PD on board: tune for a typical one
+    // (5 ms command delay, torque–speed line, 5 % joint friction).
+    let nominal = RunConditions { motor: Some(MotorModel::typical_servo()), ..Default::default() };
     if std::env::args().any(|a| a == "--check") {
         return check(&models, &strict, &loose);
     }
@@ -402,6 +408,10 @@ fn main() -> Result<(), String> {
         SweepAxis::EffortScale(vec![0.8, 0.9]),
         // 0.2 and 0.4 × body weight for 0.1 s, mid-crouch.
         SweepAxis::Push { magnitudes: vec![0.2 * weight, 0.4 * weight], direction: [1.0, 0.0, 0.0], at: 0.3, duration: 0.1 },
+        // Servo spread: slower bus, weaker or stronger torque–speed line.
+        SweepAxis::ServoLatency(vec![0.010, 0.020]),
+        SweepAxis::NoLoadSpeed(vec![0.8, 1.5]),
+        SweepAxis::JointFriction(vec![0.10]),
     ];
     let conds = one_at_a_time(&nominal, &axes);
 
