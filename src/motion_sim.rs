@@ -270,7 +270,8 @@ fn with_motor(nominal: &RunConditions, f: impl FnOnce(&mut MotorModel)) -> RunCo
 }
 
 /// Run `seq` from `start_q` under `cond` and record it (plan time: 0 = the
-/// sequence starts). The model is not modified.
+/// sequence starts at the joints — for an on-board-PD servo, one command
+/// latency after the host sends it). The model is not modified.
 pub fn simulate(
     model: &RobotModel,
     seq: &Sequence,
@@ -369,8 +370,13 @@ pub fn simulate(
 
     let (mut times, mut q, mut qd, mut tau, mut base_z, mut tilt) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for f in sim.trace().filter(|f| f.time >= cond.settle) {
-        times.push(f.time - cond.settle);
+    // Plan time 0 is when the motion starts at the joint. A servo that
+    // runs its own PD gets each target `latency` late and follows it that
+    // late — expected, not a tracking error — so its record starts then.
+    let start = cond.settle
+        + cond.motor.as_ref().filter(|m| m.pd_on_motor).map_or(0.0, |m| (m.latency / dt).round() * dt);
+    for f in sim.trace().filter(|f| f.time >= start) {
+        times.push(f.time - start);
         q.push(f.q.clone());
         qd.push(f.qvel.clone());
         tau.push(f.tau.clone());

@@ -200,4 +200,7 @@ fn motor_effects_degrade_tracking_from_the_ideal_loop() {
     // milder than the same delay inside a host-side feedback loop.
     let servo = track(Some(MotorModel { latency: 0.02, pd_on_motor: true, ..MotorModel::ideal() }));
     assert!(servo < late, "servo-side 20 ms {servo:.2}° vs host-side {late:.2}°");
+    // And with the record aligned to when the targets arrive, a pure
+    // command delay leaves tracking as it was without one.
+    assert!((servo - ideal).abs() < 1.0, "servo-side 20 ms {servo:.2}° vs ideal {ideal:.2}°");
 }
