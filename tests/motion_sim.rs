@@ -161,3 +161,43 @@ fn jump_hw_is_feasible_on_the_real_robot_where_jump_is_not() {
         assert!(plan_issues > 0 && !verdict.is_empty(), "{fixture}");
     }
 }
+
+#[test]
+fn motor_model_torque_speed_line() {
+    use articara::motion_sim::MotorModel;
+    let m = MotorModel { no_load_speed: Some(1.0), ..MotorModel::ideal() };
+    // Stall: full effort both ways.
+    assert_eq!(m.torque_range(2.0, 10.0, 0.0), (-2.0, 2.0));
+    // Half speed forward: half torque to keep driving, full to brake.
+    assert_eq!(m.torque_range(2.0, 10.0, 5.0), (-2.0, 1.0));
+    // At / past no-load speed nothing is left to drive with.
+    assert_eq!(m.torque_range(2.0, 10.0, 10.0), (-2.0, 0.0));
+    assert_eq!(m.torque_range(2.0, 10.0, -5.0), (-1.0, 2.0));
+    assert_eq!(MotorModel::ideal().torque_range(2.0, 10.0, 5.0), (-2.0, 2.0));
+}
+
+/// The custom control loop with no effects tracks like the built-in
+/// controller, and each hardware effect only makes it worse.
+#[test]
+fn motor_effects_degrade_tracking_from_the_ideal_loop() {
+    use articara::motion_sim::MotorModel;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/namiashi/namiashi_3p3_hip.misa");
+    let model = RobotModel::from_misa(&path).unwrap();
+    let seq = model.sequences.iter().find(|s| s.name == "jump_hw").unwrap().clone();
+    let plan = articara::motion::Trajectory::from_sequence(&model, &seq, &model.joint_positions).unwrap();
+    let track = |motor: Option<MotorModel>| {
+        let cond = RunConditions { motor, ..Default::default() };
+        let run = simulate(&model, &seq, &model.joint_positions, &cond, "m").unwrap();
+        RunSummary::new(&model, &run, Some(&plan)).tracking[0].1.to_degrees()
+    };
+    let builtin = track(None);
+    let ideal = track(Some(MotorModel::ideal()));
+    assert!((ideal - builtin).abs() < 2.0, "ideal loop {ideal:.2}° vs built-in {builtin:.2}°");
+    let late = track(Some(MotorModel { latency: 0.02, ..MotorModel::ideal() }));
+    let curve = track(Some(MotorModel { no_load_speed: Some(1.0), ..MotorModel::ideal() }));
+    assert!(late > ideal && curve > ideal, "ideal {ideal:.2}°, 20 ms {late:.2}°, τ–ω {curve:.2}°");
+    // A delay in front of an on-servo PD only postpones the targets: far
+    // milder than the same delay inside a host-side feedback loop.
+    let servo = track(Some(MotorModel { latency: 0.02, pd_on_motor: true, ..MotorModel::ideal() }));
+    assert!(servo < late, "servo-side 20 ms {servo:.2}° vs host-side {late:.2}°");
+}

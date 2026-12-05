@@ -28,6 +28,10 @@
 //! cargo xtask run --features mujoco --example jump_tune -- [--write]
 //! ```
 //!
+//! `--check` skips the search and runs the fixtures' current `jump_hw` /
+//! `jump_hw_high` through the motor-model sweep (loop latency, torque–speed
+//! line, joint friction; `motion_sim::MotorModel`).
+//!
 //! `--write` puts both sequences (poses `<sequence>_*`) into the two 3.3 kg
 //! fixtures, replacing earlier ones, and leaves the original `jump` alone.
 
@@ -36,7 +40,7 @@ use std::path::PathBuf;
 
 use articara::motion::{self, Trajectory};
 use articara::motion_run::{Criteria, RunSummary};
-use articara::motion_sim::{RunConditions, SweepAxis, one_at_a_time, simulate};
+use articara::motion_sim::{MotorModel, RunConditions, SweepAxis, one_at_a_time, simulate};
 use articara::robot::{NamedPose, RobotModel, Sequence, SequenceStep};
 use misarta::trajectory::InterpolationKind;
 
@@ -313,11 +317,50 @@ fn insert_sequence(text: &str, poses: &[NamedPose], seq: &Sequence) -> Result<St
     Ok(format!("{}{pose_block}{}{seq_block}{}", &text[..at_seq], &text[at_seq..at_home], &text[at_home..]))
 }
 
+/// Hardware effects the plain sweep doesn't have, one at a time, plus all
+/// of them together at typical values.
+fn motor_conditions() -> Vec<RunConditions> {
+    let mut conds = one_at_a_time(
+        &RunConditions::default(),
+        &[
+            SweepAxis::ServoLatency(vec![0.005, 0.010, 0.020]),
+            SweepAxis::Latency(vec![0.002, 0.005, 0.010]),
+            SweepAxis::NoLoadSpeed(vec![1.0, 1.5]),
+            SweepAxis::JointFriction(vec![0.05, 0.10]),
+        ],
+    );
+    conds.push(RunConditions { motor: Some(MotorModel::typical_servo()), ..Default::default() });
+    conds.push(RunConditions { motor: Some(MotorModel::typical_torque_mode()), ..Default::default() });
+    conds
+}
+
+fn check(models: &[RobotModel], strict: &Criteria, loose: &Criteria) -> Result<(), String> {
+    for (name, criteria) in [("jump_hw", strict), ("jump_hw_high", loose)] {
+        let seq = models[0].sequences.iter().find(|s| s.name == name).ok_or(format!("no {name}"))?.clone();
+        println!("{name} (tracking ≤ {:.0}°):", criteria.max_tracking.to_degrees());
+        for cond in motor_conditions() {
+            let r = evaluate_all(models, &[], &seq, &cond)?;
+            let ok = r.scores.iter().all(|s| s.summary.verdict(criteria).is_empty());
+            println!(
+                "  {:<70} clearance {:5.1} mm  track {:5.1}°  {}",
+                cond.label(),
+                r.rise() * 1e3,
+                r.worst_tracking().to_degrees(),
+                if ok { "✔".to_string() } else { format!("✖ {}", r.why(criteria)) }
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let models: Vec<RobotModel> = MODELS.iter().map(|m| RobotModel::from_misa(&fixture(m))).collect::<Result<_, _>>()?;
     let strict = Criteria::default();
     let loose = Criteria { max_tracking: 20f64.to_radians(), ..strict.clone() };
     let nominal = RunConditions::default();
+    if std::env::args().any(|a| a == "--check") {
+        return check(&models, &strict, &loose);
+    }
 
     // Baselines on the real robot: the original jump, and the earlier
     // jump_hw that was tuned on the 2.4 kg CAD model.
