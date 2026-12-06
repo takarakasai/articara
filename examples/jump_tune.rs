@@ -37,6 +37,11 @@
 //! `jump_hw_high` through the motor-model sweep (loop latency, torque–speed
 //! line, joint friction; `motion_sim::MotorModel`).
 //!
+//! `--land` keeps the fixtures' takeoffs and only searches the landing
+//! (reach out before touchdown, yield into an absorb timed to the
+//! touchdown, stand up slowly) for the least motor saturation after the
+//! apex; the full search does the same to its winners.
+//!
 //! `--write` puts both sequences (poses `<sequence>_*`) into the two 3.3 kg
 //! fixtures, replacing earlier ones, and leaves the original `jump` alone.
 
@@ -44,7 +49,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use articara::motion::{self, Trajectory};
-use articara::motion_run::{Criteria, RunSummary};
+use articara::motion_run::{Criteria, RunSummary, SATURATED};
 use articara::motion_sim::{MotorModel, RunConditions, SweepAxis, one_at_a_time, simulate};
 use articara::robot::{NamedPose, RobotModel, Sequence, SequenceStep};
 use misarta::trajectory::InterpolationKind;
@@ -175,6 +180,11 @@ struct Score {
     rise: f64,
     plan_issues: usize,
     summary: RunSummary,
+    /// Plan time the robot is back on the ground after the apex.
+    touchdown: Option<f64>,
+    /// Seconds after the apex with some motor at ≥ 95 % torque — how hard
+    /// the landing is on the motors.
+    land_sat: f64,
 }
 
 fn evaluate(model: &RobotModel, seq: &Sequence, start: &[f64], cond: &RunConditions) -> Result<Score, String> {
@@ -196,7 +206,18 @@ fn evaluate(model: &RobotModel, seq: &Sequence, start: &[f64], cond: &RunConditi
     }
     let ground = clearance.first().map_or(0.0, |c| c.1);
     let rise = clearance.iter().map(|c| c.1 - ground).fold(0.0, f64::max);
-    Ok(Score { rise, plan_issues, summary })
+    let apex = clearance.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0.0, |c| c.0);
+    let touchdown = (rise > 0.005)
+        .then(|| clearance.iter().find(|c| c.0 > apex && c.1 - ground < 0.002).map(|c| c.0))
+        .flatten();
+    let tau = run.tau.as_ref().ok_or("no torques")?;
+    let efforts: Vec<f64> = run.joints.iter().map(|j| model.joint_map.get(j).map_or(0.0, |&i| model.joints[i].effort)).collect();
+    let land_sat = (0..run.times.len().saturating_sub(1))
+        .filter(|&k| run.times[k] >= apex)
+        .filter(|&k| efforts.iter().enumerate().any(|(c, &e)| e > 0.0 && tau[c][k].abs() >= SATURATED * e))
+        .map(|k| run.times[k + 1] - run.times[k])
+        .sum();
+    Ok(Score { rise, plan_issues, summary, touchdown, land_sat })
 }
 
 fn kind_name(k: InterpolationKind) -> &'static str {
@@ -229,6 +250,9 @@ impl Multi {
     }
     fn passes(&self, criteria: &Criteria) -> bool {
         self.plan_issues() == 0 && self.scores.iter().all(|s| s.summary.verdict(criteria).is_empty())
+    }
+    fn land_sat(&self) -> f64 {
+        self.scores.iter().map(|s| s.land_sat).fold(0.0, f64::max)
     }
     fn worst_tracking(&self) -> f64 {
         self.scores.iter().filter_map(|s| s.summary.tracking.first().map(|t| t.1)).fold(0.0, f64::max)
@@ -324,6 +348,186 @@ fn insert_sequence(text: &str, poses: &[NamedPose], seq: &Sequence) -> Result<St
 
 /// Hardware effects the plain sweep doesn't have, one at a time, plus all
 /// of them together at typical values.
+/// How the robot comes down: legs reach out before touchdown (better
+/// leverage, more stroke), yield into `absorb` from just before touchdown
+/// (riding the impact down instead of stopping it), then stand up slowly.
+#[derive(Clone, Debug)]
+struct Landing {
+    /// Leg extension held for touchdown (crouch scale).
+    reach: f64,
+    /// Deepest point of the absorb (crouch scale).
+    absorb: f64,
+    t_absorb: f64,
+    /// When the absorb starts, relative to the touchdown seen in the probe run.
+    offset: f64,
+    t_recover: f64,
+}
+
+/// Steps up to and including the tuck: the takeoff `tune_landing` keeps.
+fn takeoff(seq: &Sequence) -> Vec<SequenceStep> {
+    let end = seq.steps.iter().position(|s| s.pose_name.ends_with("_tuck")).map_or(seq.steps.len(), |i| i + 1);
+    seq.steps[..end].to_vec()
+}
+
+/// `takeoff` + the landing; `hold` = seconds in `reach` before the absorb.
+fn with_landing(model: &RobotModel, name: &str, base: &[NamedPose], up: &[SequenceStep], l: &Landing, hold: f64) -> (Vec<NamedPose>, Sequence) {
+    let tuck = base.iter().find(|p| p.name == format!("{name}_tuck")).expect("tuck pose");
+    let reach = leg_pose(&format!("{name}_reach"), 1.3 * l.reach, -2.6 * l.reach);
+    let absorb = leg_pose(&format!("{name}_absorb"), 1.3 * l.absorb, -2.6 * l.absorb);
+    let land = leg_pose(&format!("{name}_land"), 0.5, -1.0);
+    let t_reach = safe_duration(model, tuck, &reach, 0.8, peak_factor(InterpolationKind::QuinticSmooth)).max(0.05);
+    let step = |pose: &NamedPose, duration: f64, kind| SequenceStep { pose_name: pose.name.clone(), duration, kind };
+    let mut steps = up.to_vec();
+    steps.push(step(&reach, t_reach, InterpolationKind::QuinticSmooth));
+    if hold > 0.005 {
+        steps.push(step(&reach, hold, InterpolationKind::Linear));
+    }
+    steps.push(step(&absorb, l.t_absorb, InterpolationKind::CubicSmooth));
+    steps.push(step(&land, l.t_recover, InterpolationKind::QuinticSmooth));
+    let mut poses: Vec<NamedPose> = base.iter().filter(|p| up.iter().any(|s| s.pose_name == p.name)).cloned().collect();
+    poses.extend([reach, absorb, land]);
+    (poses, Sequence { name: name.into(), steps })
+}
+
+/// Search the landing of `name` (takeoff unchanged) for the least motor
+/// saturation after the apex; robustness over `conds` decides among the
+/// best five. Returns the poses and sequence, or None if nothing passes.
+fn tune_landing(
+    models: &[RobotModel],
+    name: &str,
+    base: &[NamedPose],
+    seq: &Sequence,
+    criteria: &Criteria,
+    nominal: &RunConditions,
+    conds: &[RunConditions],
+) -> Result<Option<(Vec<NamedPose>, Sequence)>, String> {
+    let up = takeoff(seq);
+    let up_end: f64 = up.iter().map(|s| s.duration).sum();
+    let before = evaluate_all(models, base, seq, nominal)?;
+    println!(
+        "\n{name} landing — now: clearance {:.1} mm, saturated {:.2} s after the apex — {}",
+        before.rise() * 1e3,
+        before.land_sat(),
+        before.why(criteria)
+    );
+    let mut results = Vec::new();
+    let mut fails: BTreeMap<String, usize> = BTreeMap::new();
+    for reach in [0.2, 0.3, 0.4, 0.5] {
+        // Probe: hold the reach long enough to see where the feet touch down.
+        let probe = Landing { reach, absorb: 0.5, t_absorb: 0.3, offset: 0.0, t_recover: 0.5 };
+        let (poses, pseq) = with_landing(&models[0], name, base, &up, &probe, 0.6);
+        let p = evaluate_all(models, &poses, &pseq, nominal)?;
+        let tds: Vec<f64> = p.scores.iter().filter_map(|s| s.touchdown).collect();
+        if tds.len() != models.len() {
+            println!("  reach {reach}: no touchdown seen, skipped");
+            continue;
+        }
+        let td = tds.iter().sum::<f64>() / tds.len() as f64;
+        let t_reach = pseq.steps[up.len()].duration;
+        for absorb in [0.5, 0.6, 0.75] {
+            for t_absorb in [0.06, 0.1, 0.2] {
+                let mut holds = Vec::new();
+                for offset in [-0.04, -0.02, 0.0, 0.02] {
+                    // Touchdown before the reach ends: offsets alike.
+                    let hold = (td + offset - up_end - t_reach).max(0.0);
+                    if holds.iter().any(|h: &f64| (h - hold).abs() < 1e-3) {
+                        continue;
+                    }
+                    holds.push(hold);
+                    for t_recover in [0.6, 1.0] {
+                        let l = Landing { reach, absorb, t_absorb, offset, t_recover };
+                        let (poses, cseq) = with_landing(&models[0], name, base, &up, &l, hold);
+                        let m = evaluate_all(models, &poses, &cseq, nominal)?;
+                        if !m.passes(criteria) {
+                            *fails.entry(m.why(criteria)).or_insert(0usize) += 1;
+                        } else if m.rise() < 0.9 * before.rise() {
+                            *fails.entry(format!("clearance {:.1} mm < 90 %", m.rise() * 1e3)).or_insert(0) += 1;
+                        } else {
+                            results.push((l, hold, m));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut fails: Vec<_> = fails.into_iter().collect();
+    fails.sort_by(|a, b| b.1.cmp(&a.1));
+    for (why, n) in fails.iter().take(4) {
+        println!("  {n:4} fail: {why}");
+    }
+    results.sort_by(|a, b| a.2.land_sat().total_cmp(&b.2.land_sat()));
+    println!("  {} landings pass (clearance ≥ 90 % of now); least saturated:", results.len());
+    println!("  reach absorb t_abs offset t_rec  hold | sat s  clear mm  track°");
+    for (l, hold, m) in results.iter().take(5) {
+        println!(
+            "  {:5.2} {:6.2} {:5.2} {:6.2} {:5.2} {:5.2} | {:5.2} {:9.1} {:7.1}",
+            l.reach,
+            l.absorb,
+            l.t_absorb,
+            l.offset,
+            l.t_recover,
+            hold,
+            m.land_sat(),
+            m.rise() * 1e3,
+            m.worst_tracking().to_degrees()
+        );
+    }
+    // Conditions failed (labels) over both models.
+    let robust = |poses: &[NamedPose], s: &Sequence| -> Result<Vec<String>, String> {
+        let mut failed = Vec::new();
+        for c in conds {
+            let r = evaluate_all(models, poses, s, c)?;
+            if !r.scores.iter().all(|s| s.summary.verdict(criteria).is_empty()) {
+                failed.push(format!("{} ({})", c.label(), r.why(criteria)));
+            }
+        }
+        Ok(failed)
+    };
+    let now = robust(base, seq)?;
+    for f in &now {
+        println!("  now fails: {f}");
+    }
+    // The 8 least saturated distinct shapes (offset / recovery variants of
+    // one shape behave alike).
+    let mut shapes: Vec<&(Landing, f64, Multi)> = Vec::new();
+    for r in &results {
+        if shapes.len() < 8 && !shapes.iter().any(|q| q.0.reach == r.0.reach && q.0.absorb == r.0.absorb && q.0.t_absorb == r.0.t_absorb) {
+            shapes.push(r);
+        }
+    }
+    let mut best: Option<(usize, f64, Vec<String>, Vec<NamedPose>, Sequence)> = None;
+    for (l, hold, m) in shapes {
+        let (poses, s) = with_landing(&models[0], name, base, &up, l, *hold);
+        let failed = robust(&poses, &s)?;
+        let pass = conds.len() - failed.len();
+        println!("  robustness {pass}/{}: {l:?} hold {hold:.2} — sat {:.2} s", conds.len(), m.land_sat());
+        if best.as_ref().is_none_or(|b| (pass, -m.land_sat()) > (b.0, -b.1)) {
+            best = Some((pass, m.land_sat(), failed, poses, s));
+        }
+    }
+    let Some((pass, sat, failed, poses, s)) = best else {
+        println!("  none feasible");
+        return Ok(None);
+    };
+    let now = conds.len() - now.len();
+    println!(
+        "  chosen: saturated {sat:.2} s after the apex (was {:.2}), {pass}/{n} conditions pass (was {now}/{n})",
+        before.land_sat(),
+        n = conds.len()
+    );
+    for f in &failed {
+        println!("    fails: {f}");
+    }
+    if pass < now {
+        println!("  less robust than now: kept the current landing");
+        return Ok(None);
+    }
+    for st in &s.steps {
+        println!("    step {:<22} {:.3} s {:?}", st.pose_name, st.duration, st.kind);
+    }
+    Ok(Some((poses, s)))
+}
+
 fn motor_conditions() -> Vec<RunConditions> {
     let mut conds = one_at_a_time(
         &RunConditions::default(),
@@ -371,6 +575,35 @@ fn main() -> Result<(), String> {
         return check(&models, &strict, &loose);
     }
 
+    let weight = models[0].links.iter().map(|l| l.inertial.mass).sum::<f64>() * 9.80665;
+    let axes = [
+        SweepAxis::GroundFriction(vec![0.4, 1.0]),
+        SweepAxis::KpScale(vec![0.7, 1.4]),
+        SweepAxis::KvScale(vec![0.5, 2.0]),
+        SweepAxis::DampingScale(vec![0.0, 3.0]),
+        SweepAxis::EffortScale(vec![0.8, 0.9]),
+        // 0.2 and 0.4 × body weight for 0.1 s, mid-crouch.
+        SweepAxis::Push { magnitudes: vec![0.2 * weight, 0.4 * weight], direction: [1.0, 0.0, 0.0], at: 0.3, duration: 0.1 },
+        // Servo spread: slower bus, weaker or stronger torque–speed line.
+        SweepAxis::ServoLatency(vec![0.010, 0.020]),
+        SweepAxis::NoLoadSpeed(vec![0.8, 1.5]),
+        SweepAxis::JointFriction(vec![0.10]),
+    ];
+    let conds = one_at_a_time(&nominal, &axes);
+
+    let mut chosen = Vec::new();
+    if std::env::args().any(|a| a == "--land") {
+        for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose)] {
+            let seq = models[0].sequences.iter().find(|s| s.name == name).ok_or(format!("no {name}"))?.clone();
+            let base: Vec<NamedPose> = models[0].poses.iter().filter(|p| seq.steps.iter().any(|s| s.pose_name == p.name)).cloned().collect();
+            // Kept as is when nothing better: both are rewritten together, since
+            // stripping `jump_hw` also drops the `jump_hw_high_*` poses.
+            let new = tune_landing(&models, name, &base, &seq, criteria, &nominal, &conds)?;
+            chosen.push(new.unwrap_or((base, seq)));
+        }
+        return write(&chosen);
+    }
+
     // Baselines on the real robot: the original jump, and the earlier
     // jump_hw that was tuned on the 2.4 kg CAD model.
     let jump = models[0].sequences.iter().find(|s| s.name == "jump").ok_or("no 'jump'")?.clone();
@@ -402,23 +635,7 @@ fn main() -> Result<(), String> {
             }
         }
     }
-    let weight = models[0].links.iter().map(|l| l.inertial.mass).sum::<f64>() * 9.80665;
-    let axes = [
-        SweepAxis::GroundFriction(vec![0.4, 1.0]),
-        SweepAxis::KpScale(vec![0.7, 1.4]),
-        SweepAxis::KvScale(vec![0.5, 2.0]),
-        SweepAxis::DampingScale(vec![0.0, 3.0]),
-        SweepAxis::EffortScale(vec![0.8, 0.9]),
-        // 0.2 and 0.4 × body weight for 0.1 s, mid-crouch.
-        SweepAxis::Push { magnitudes: vec![0.2 * weight, 0.4 * weight], direction: [1.0, 0.0, 0.0], at: 0.3, duration: 0.1 },
-        // Servo spread: slower bus, weaker or stronger torque–speed line.
-        SweepAxis::ServoLatency(vec![0.010, 0.020]),
-        SweepAxis::NoLoadSpeed(vec![0.8, 1.5]),
-        SweepAxis::JointFriction(vec![0.10]),
-    ];
-    let conds = one_at_a_time(&nominal, &axes);
 
-    let mut chosen = Vec::new();
     for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose)] {
         let mut ok: Vec<&(Candidate, Multi)> = results.iter().filter(|(_, m)| m.passes(criteria)).collect();
         ok.sort_by(|a, b| b.1.rise().total_cmp(&a.1.rise()));
@@ -476,20 +693,25 @@ fn main() -> Result<(), String> {
         for st in &seq.steps {
             println!("    step {:<22} {:.3} s {:?}", st.pose_name, st.duration, st.kind);
         }
-        chosen.push((poses, seq));
+        // Then soften its landing.
+        chosen.push(tune_landing(&models, name, &poses, &seq, criteria, &nominal, &conds)?.unwrap_or((poses, seq)));
     }
+    write(&chosen)
+}
 
+/// With `--write`: put `chosen` into the 3.3 kg fixtures.
+fn write(chosen: &[(Vec<NamedPose>, Sequence)]) -> Result<(), String> {
     if std::env::args().any(|a| a == "--write") {
         for m in MODELS {
             let path = fixture(m);
             let mut text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            for (poses, seq) in &chosen {
+            for (poses, seq) in chosen {
                 text = strip_sequence(&text, &seq.name);
                 text = insert_sequence(&text, poses, seq)?;
             }
             std::fs::write(&path, &text).map_err(|e| e.to_string())?;
             let check = RobotModel::from_misa(&path)?;
-            for (_, seq) in &chosen {
+            for (_, seq) in chosen {
                 if !check.sequences.iter().any(|s| s.name == seq.name) {
                     return Err(format!("{}: written file lost {}", path.display(), seq.name));
                 }

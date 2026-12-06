@@ -150,16 +150,22 @@ fn jump_hw_is_feasible_on_the_real_robot_where_jump_is_not() {
             let plan = articara::motion::Trajectory::from_sequence(&model, &seq, &model.joint_positions).unwrap();
             let plan_issues = articara::motion::check(&model, &articara::motion::sample_series(&model, &plan, 0.005)).len();
             let run = simulate(&model, &seq, &model.joint_positions, &servo, name).unwrap();
-            (plan_issues, RunSummary::new(&model, &run, Some(&plan)).verdict(criteria))
+            let summary = RunSummary::new(&model, &run, Some(&plan));
+            (plan_issues, summary.verdict(criteria), summary.saturated_time)
         };
         let strict = Criteria { max_tracking: 15f64.to_radians(), ..Criteria::default() };
         let loose = Criteria { max_tracking: 20f64.to_radians(), ..Criteria::default() };
         for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose)] {
-            let (plan_issues, verdict) = check(name, criteria);
+            let (plan_issues, verdict, saturated) = check(name, criteria);
             assert_eq!(plan_issues, 0, "{fixture} {name}");
             assert!(verdict.is_empty(), "{fixture} {name}: {verdict:?}");
+            // Soft landing (reach, absorb, slow stand-up): the motors are
+            // pinned ≈ 0.1 s in all (the original `jump` ≈ 0.35 s; before
+            // the landing was tuned, jump_hw_high ≈ 0.34 s after the apex alone).
+            let saturated = saturated.unwrap();
+            assert!(saturated < 0.2, "{fixture} {name}: saturated {saturated:.3} s");
         }
-        let (plan_issues, verdict) = check("jump", &strict);
+        let (plan_issues, verdict, _) = check("jump", &strict);
         assert!(plan_issues > 0 && !verdict.is_empty(), "{fixture}");
     }
 }
