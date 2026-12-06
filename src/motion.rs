@@ -318,6 +318,8 @@ pub enum IssueKind {
     Velocity,
     /// `|τ|` above the joint's `effort`.
     Torque,
+    /// Two links' collision geometry overlaps (see [`collisions`]).
+    Collision,
 }
 
 impl IssueKind {
@@ -326,6 +328,7 @@ impl IssueKind {
             IssueKind::Position => "limit",
             IssueKind::Velocity => "velocity",
             IssueKind::Torque => "torque",
+            IssueKind::Collision => "collision",
         }
     }
 }
@@ -341,12 +344,16 @@ pub struct Issue {
     pub peak: f64,
     /// The bound it broke.
     pub limit: f64,
+    /// For a collision: the two links, `"a ↔ b"` (`joint` is the joint
+    /// moving `a`).
+    pub detail: Option<String>,
 }
 
 /// Every interval where a joint leaves its range or exceeds its declared
-/// `velocity` / `effort` (0 = undeclared, not checked).
+/// `velocity` / `effort` (0 = undeclared, not checked), or where two links
+/// collide ([`collisions`]).
 pub fn check(model: &RobotModel, series: &Series) -> Vec<Issue> {
-    let mut issues = Vec::new();
+    let mut issues = collisions(model, series);
     for (c, &ji) in series.joints.iter().enumerate() {
         let joint = &model.joints[ji];
         let has_range = joint.joint_type != "continuous" && joint.upper > joint.lower;
@@ -370,6 +377,7 @@ pub fn check(model: &RobotModel, series: &Series) -> Vec<Issue> {
                             t_end: series.times[k],
                             peak: value,
                             limit,
+                            detail: None,
                         })
                     }
                     (None, _) => issues.extend(open.take()),
@@ -404,6 +412,90 @@ pub fn check(model: &RobotModel, series: &Series) -> Vec<Issue> {
         }
     }
     issues.sort_by(|a, b| a.t_start.total_cmp(&b.t_start));
+    issues
+}
+
+/// Sampling step of the collision check (s); finer samples are skipped.
+const COLLISION_DT: f64 = 0.01;
+
+/// Intervals where two links' collision geometry overlaps.
+///
+/// Not checked: adjacent links (joined by a joint), links with collision
+/// turned off, pairs the model's collision matrix disables, and pairs
+/// already touching in the first sample — those are modelling contacts
+/// the motion can't avoid, not something it causes. Samples with an
+/// unrecorded (NaN) joint are skipped.
+pub fn collisions(model: &RobotModel, series: &Series) -> Vec<Issue> {
+    if series.times.is_empty() {
+        return Vec::new();
+    }
+    let mut work = model.clone();
+    if work.misarta_cache.is_none() {
+        work.rebuild_misarta_model();
+    }
+    let (gmodel, geo_map) = work.build_collision_geometry_with_map();
+    if geo_map.len() < 2 {
+        return Vec::new();
+    }
+    let link_name = |gi: usize| geo_map.get(gi).map(|&(li, _)| model.links[li].name.as_str());
+    let checked = |a: &str, b: &str| {
+        let on = |l: &str| model.link_map.get(l).is_some_and(|&li| model.links[li].collision_enabled);
+        on(a) && on(b) && !model.collision_pairs.iter().any(|p| !p.enabled && p.matches(a, b))
+    };
+    // The joint that moves a link (for the issue's `joint`).
+    let moving_joint = |l: &str| model.joints.iter().position(|j| j.child_link == l).unwrap_or(0);
+
+    let dt = series.times.get(1).map_or(COLLISION_DT, |t| t - series.times[0]).max(1e-6);
+    let stride = ((COLLISION_DT / dt).round() as usize).max(1);
+    let mut samples: Vec<usize> = (0..series.times.len()).step_by(stride).collect();
+    if samples.last() != Some(&(series.times.len() - 1)) {
+        samples.push(series.times.len() - 1);
+    }
+
+    let mut at_rest: Option<std::collections::BTreeSet<(String, String)>> = None;
+    let mut open: std::collections::BTreeMap<(String, String), Issue> = Default::default();
+    let mut issues = Vec::new();
+    for k in samples {
+        let mut nan = false;
+        for (c, &ji) in series.joints.iter().enumerate() {
+            let v = series.q[c][k];
+            nan |= !v.is_finite();
+            work.joint_positions[ji] = v;
+        }
+        if nan {
+            continue;
+        }
+        let q = work.mc().build_q(&work);
+        let touching: std::collections::BTreeSet<(String, String)> =
+            misarta::collision::collision_pairs(&work.mc().model, &gmodel, &q, true)
+                .iter()
+                .filter_map(|p| {
+                    let (a, b) = (link_name(p.a)?, link_name(p.b)?);
+                    (a != b && checked(a, b)).then(|| if a <= b { (a.to_string(), b.to_string()) } else { (b.to_string(), a.to_string()) })
+                })
+                .collect();
+        let rest = at_rest.get_or_insert_with(|| touching.clone());
+        let t = series.times[k];
+        for pair in touching.iter().filter(|p| !rest.contains(*p)) {
+            open.entry(pair.clone())
+                .and_modify(|i| i.t_end = t)
+                .or_insert_with(|| Issue {
+                    joint: moving_joint(&pair.0),
+                    kind: IssueKind::Collision,
+                    t_start: t,
+                    t_end: t,
+                    peak: 0.0,
+                    limit: 0.0,
+                    detail: Some(format!("{} ↔ {}", pair.0, pair.1)),
+                });
+        }
+        // Pairs no longer touching close their interval.
+        let closed: Vec<_> = open.keys().filter(|p| !touching.contains(*p)).cloned().collect();
+        for p in closed {
+            issues.extend(open.remove(&p));
+        }
+    }
+    issues.extend(open.into_values());
     issues
 }
 
@@ -589,6 +681,80 @@ mod tests {
         let err = tracking_error(&traj, &actual);
         assert_eq!(err.len(), 1);
         assert!((err[0].1 - 0.1).abs() < 1e-9 && err[0].2 == 1.0, "{err:?}");
+    }
+
+    #[test]
+    fn collisions_are_found_over_time_and_rest_contacts_ignored() {
+        use crate::robot::{CollisionData, GeomData};
+        // base (sphere r 0.1 at origin) → shoulder → arm with a 0.05 sphere
+        // 0.3 m out along X; a fixed "post" sphere sits at (0, 0, -0.3) on
+        // the base. Rotating the shoulder by +π/2 about Y swings the arm's
+        // sphere onto the post. The arm-tip and base spheres stay apart.
+        let mut model = arm();
+        let base = model.link_map["base_link"];
+        model.links[base].collisions = vec![CollisionData {
+            origin: na::Isometry3::translation(0.0, 0.0, -0.3),
+            geometry: GeomData::Sphere { radius: 0.05 },
+            physics: None,
+        }];
+        let arm_li = model.link_map["arm"];
+        model.links[arm_li].collisions = vec![CollisionData {
+            origin: na::Isometry3::translation(0.3, 0.0, 0.0),
+            geometry: GeomData::Sphere { radius: 0.05 },
+            physics: None,
+        }];
+        // A second child of the base so the arm and base aren't the only
+        // (adjacent, never checked) pair: a link welded to the base.
+        model
+            .add_child(
+                "base_link",
+                "post",
+                "post_weld",
+                "fixed",
+                na::Isometry3::translation(0.0, 0.0, -0.3),
+                na::Vector3::z(),
+                GeomData::Sphere { radius: 0.05 },
+                [1.0; 4],
+                0.0,
+                0.0,
+            )
+            .unwrap();
+        let post = model.link_map["post"];
+        model.links[post].collisions = vec![CollisionData {
+            origin: na::Isometry3::identity(),
+            geometry: GeomData::Sphere { radius: 0.05 },
+            physics: None,
+        }];
+        model.links[base].collisions.clear();
+        model.joints[model.joint_map["shoulder"]].upper = 2.0;
+        model.rebuild_misarta_model();
+
+        model.poses = vec![pose("down", std::f64::consts::FRAC_PI_2)];
+        let shoulder = model.joint_map["shoulder"];
+        let start: Vec<f64> = model.joints.iter().map(|_| 0.0).collect();
+        let traj = Trajectory::from_sequence(&model, &seq(&[("down", 1.0)]), &start).unwrap();
+        let series = sample_series(&model, &traj, 0.01);
+        let hits = collisions(&model, &series);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let h = &hits[0];
+        assert_eq!(h.kind, IssueKind::Collision);
+        assert_eq!(h.detail.as_deref(), Some("arm ↔ post"));
+        assert_eq!(h.joint, shoulder);
+        // Spheres 0.1 m apart centre-to-centre touch once the arm is within
+        // ~19° of straight down: from t ≈ 0.79 s to the end.
+        assert!((h.t_start - 0.79).abs() < 0.03 && h.t_end == 1.0, "{h:?}");
+        // And `check` reports it alongside the limit issues.
+        assert!(check(&model, &series).iter().any(|i| i.kind == IssueKind::Collision));
+
+        // Disabled in the collision matrix → not reported.
+        model.collision_pairs.push(crate::robot::CollisionPair::new("arm", "post", false));
+        assert!(collisions(&model, &series).is_empty());
+        model.collision_pairs.clear();
+
+        // Already touching at the start → a modelling contact, ignored.
+        let from_down: Vec<f64> = model.joints.iter().enumerate().map(|(j, _)| if j == shoulder { 1.5 } else { 0.0 }).collect();
+        let traj = Trajectory::from_sequence(&model, &seq(&[("down", 0.5)]), &from_down).unwrap();
+        assert!(collisions(&model, &sample_series(&model, &traj, 0.01)).is_empty());
     }
 
     #[test]

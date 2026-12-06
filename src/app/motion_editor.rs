@@ -437,6 +437,7 @@ fn issue_color(kind: IssueKind) -> egui::Color32 {
         IssueKind::Position => egui::Color32::from_rgb(230, 70, 70),
         IssueKind::Velocity => egui::Color32::from_rgb(240, 160, 40),
         IssueKind::Torque => egui::Color32::from_rgb(200, 90, 230),
+        IssueKind::Collision => egui::Color32::from_rgb(90, 170, 240),
     }
 }
 
@@ -1629,25 +1630,35 @@ fn issue_list<'a>(
     egui::ScrollArea::vertical().id_salt("motion_issues").show(ui, |ui| {
         for issue in issues {
             let joint = &model.joints[issue.joint];
-            let deg = joint.joint_type != "prismatic" && issue.kind != IssueKind::Torque;
-            let (unit, f) = match (issue.kind, deg) {
-                (IssueKind::Torque, _) => (if joint.joint_type == "prismatic" { "N" } else { "N·m" }, 1.0),
-                (IssueKind::Velocity, true) => ("°/s", 180.0 / std::f64::consts::PI),
-                (IssueKind::Position, true) => ("°", 180.0 / std::f64::consts::PI),
-                (IssueKind::Velocity, false) => ("m/s", 1.0),
-                (IssueKind::Position, false) => ("m", 1.0),
-            };
             let late = after_end(issue);
-            let text = format!(
-                "{:.2}–{:.2}s {} {}: {:.1} (limit {:.1}) {unit}{}",
-                issue.t_start,
-                issue.t_end,
-                joint.name,
-                issue.kind.label(),
-                issue.peak * f,
-                issue.limit * f,
-                if late { " (after end)" } else { "" }
-            );
+            let late_note = if late { " (after end)" } else { "" };
+            let text = if issue.kind == IssueKind::Collision {
+                format!(
+                    "{:.2}–{:.2}s {} {}{late_note}",
+                    issue.t_start,
+                    issue.t_end,
+                    issue.detail.as_deref().unwrap_or(&joint.name),
+                    issue.kind.label(),
+                )
+            } else {
+                let deg = joint.joint_type != "prismatic" && issue.kind != IssueKind::Torque;
+                let (unit, f) = match (issue.kind, deg) {
+                    (IssueKind::Torque, _) => (if joint.joint_type == "prismatic" { "N" } else { "N·m" }, 1.0),
+                    (IssueKind::Velocity, true) => ("°/s", 180.0 / std::f64::consts::PI),
+                    (IssueKind::Position, true) => ("°", 180.0 / std::f64::consts::PI),
+                    (IssueKind::Velocity, false) => ("m/s", 1.0),
+                    (IssueKind::Position, false) | (IssueKind::Collision, _) => ("m", 1.0),
+                };
+                format!(
+                    "{:.2}–{:.2}s {} {}: {:.1} (limit {:.1}) {unit}{late_note}",
+                    issue.t_start,
+                    issue.t_end,
+                    joint.name,
+                    issue.kind.label(),
+                    issue.peak * f,
+                    issue.limit * f,
+                )
+            };
             let color = if late { issue_color(issue.kind).gamma_multiply(0.5) } else { issue_color(issue.kind) };
             if ui.add(egui::Label::new(egui::RichText::new(text).small().color(color)).sense(egui::Sense::click())).clicked() {
                 clicked = Some(issue);

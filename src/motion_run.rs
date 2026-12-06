@@ -448,7 +448,7 @@ impl RunSummary {
                 .filter(|i| match i.kind {
                     IssueKind::Velocity => run.qd.is_some(),
                     IssueKind::Torque => run.tau.is_some(),
-                    IssueKind::Position => true,
+                    IssueKind::Position | IssueKind::Collision => true,
                 })
                 .collect(),
             motion_end,
