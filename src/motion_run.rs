@@ -411,7 +411,14 @@ pub struct RunSummary {
     pub tracking: Vec<(usize, f64, f64)>,
     pub max_tilt: Option<f64>,
     pub min_base_z: Option<f64>,
+    /// Seconds (whole run, motion and after) during which some joint
+    /// declaring effort is at ≥ [`SATURATED`] of it — how long the motors
+    /// are pinned, e.g. by a hard landing.
+    pub saturated_time: Option<f64>,
 }
+
+/// `|τ| / effort` at which a motor counts as saturated.
+pub const SATURATED: f64 = 0.95;
 
 impl RunSummary {
     pub fn new(model: &RobotModel, run: &RunRecord, plan: Option<&Trajectory>) -> Self {
@@ -461,6 +468,7 @@ impl RunSummary {
                 .unwrap_or_default(),
             max_tilt: finite(&run.tilt).and_then(|v| v.into_iter().reduce(f64::max)),
             min_base_z: finite(&run.base_z).and_then(|v| v.into_iter().reduce(f64::min)),
+            saturated_time: run.tau.as_ref().map(|_| saturated_time(model, &series)),
         }
     }
 
@@ -489,6 +497,21 @@ impl RunSummary {
     pub fn issues_during(&self) -> usize {
         self.issues.iter().filter(|i| !self.after_end(i)).count()
     }
+}
+
+/// Total time some joint is at ≥ [`SATURATED`] of its effort; each
+/// sample stands for the interval up to the next one.
+fn saturated_time(model: &RobotModel, series: &Series) -> f64 {
+    let t = &series.times;
+    (0..t.len().saturating_sub(1))
+        .filter(|&k| {
+            series.joints.iter().enumerate().any(|(c, &ji)| {
+                let e = model.joints[ji].effort;
+                e > 0.0 && series.tau[c][k].abs() >= SATURATED * e
+            })
+        })
+        .map(|k| t[k + 1] - t[k])
+        .sum()
 }
 
 #[cfg(test)]
@@ -605,6 +628,8 @@ mod tests {
         assert!((s.tracking[0].1 - 1.2).abs() < 1e-9);
         assert_eq!(s.max_tilt, Some(0.1));
         assert_eq!(s.min_base_z, Some(0.29));
+        // j1 at 3 > 0.95 × 2 from t = 0.5 to the next sample at 1.0.
+        assert_eq!(s.saturated_time, Some(0.5));
 
         // A landing spike after the plan's end (t = 1.0) counts separately.
         let mut tail = run.clone();
@@ -639,6 +664,7 @@ mod tests {
         let bare = RunRecord { qd: None, tau: None, ..run };
         let s = RunSummary::new(&m, &bare, None);
         assert!(s.worst_torque.is_none() && s.worst_velocity.is_none() && s.tracking.is_empty());
+        assert!(s.saturated_time.is_none());
         assert!(s.issues.iter().all(|i| i.kind == IssueKind::Position));
     }
 

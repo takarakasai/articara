@@ -24,7 +24,7 @@
 use std::hash::{Hash, Hasher};
 
 use eframe::egui;
-use egui_plot::{HLine, Line, LineStyle, Plot, PlotPoints, VLine};
+use egui_plot::{HLine, Line, LineStyle, MarkerShape, Plot, PlotPoints, PlotTransform, Points, VLine};
 
 use articara::motion::{self, Issue, IssueKind, Series, Trajectory};
 use articara::motion_export::{Feedforward, HardwareExport};
@@ -256,6 +256,11 @@ pub(super) struct MotionEditorState {
     selected_key: Option<usize>,
     /// Keyframe being dragged on the timeline.
     dragging_key: Option<usize>,
+    /// `(keyframe, joint)` whose value is being dragged on the plot.
+    dragging_value: Option<(usize, usize)>,
+    /// Last frame's plot transform: hit-tests the keyframe handles before
+    /// the plot decides whether a drag pans it.
+    plot_transform: Option<PlotTransform>,
     signal: PlotSignal,
     /// Joint indices shown in the plot.
     shown_joints: std::collections::BTreeSet<usize>,
@@ -317,6 +322,8 @@ impl Default for MotionEditorState {
             speed: 1.0,
             selected_key: None,
             dragging_key: None,
+            dragging_value: None,
+            plot_transform: None,
             signal: PlotSignal::Position,
             shown_joints: Default::default(),
             new_key_kind: InterpolationKind::QuinticSmooth,
@@ -430,6 +437,20 @@ fn analysis_key(model: &articara::robot::RobotModel, seq: usize, start_q: &[f64]
         (j.lower.to_bits(), j.upper.to_bits(), j.velocity.to_bits(), j.effort.to_bits()).hash(&mut h);
     }
     h.finish()
+}
+
+/// A keyframe's value on a position curve in the plot.
+#[derive(Clone, Copy)]
+struct KeyHandle {
+    key: usize,
+    joint: usize,
+    /// Index into the shown joints (for the curve colour).
+    color_index: usize,
+    t: f64,
+    /// Plotted value (° for rotations, m for slides).
+    y: f64,
+    /// Plotted units per model unit.
+    scale: f64,
 }
 
 fn issue_color(kind: IssueKind) -> egui::Color32 {
@@ -1264,9 +1285,40 @@ impl ArticaraApp {
             ui.vertical(|ui| {
                 ui.set_width(plot_width);
                 if let Some(series) = series {
+                    // Keyframe handles on the position curves: drag one up or
+                    // down to change that joint's angle in the key's pose.
+                    let handles: Vec<KeyHandle> = match (&analysis.trajectory, st.signal) {
+                        (Ok(traj), PlotSignal::Position) => {
+                            let joints = &model.joints;
+                            key_times
+                                .iter()
+                                .enumerate()
+                                .flat_map(|(k, &t)| {
+                                    let q = traj.sample(t).0;
+                                    st.shown_joints.iter().enumerate().filter_map(move |(n, &ji)| {
+                                        let scale = if joints[ji].joint_type != "prismatic" { 180.0 / std::f64::consts::PI } else { 1.0 };
+                                        q.get(ji).map(|v| KeyHandle { key: k, joint: ji, color_index: n, t, y: v * scale, scale })
+                                    })
+                                })
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let hit = |tf: &PlotTransform, pos: egui::Pos2| {
+                        handles
+                            .iter()
+                            .map(|h| (h, tf.position_from_point(&egui_plot::PlotPoint::new(h.t, h.y)).distance(pos)))
+                            .filter(|(_, d)| *d < 8.0)
+                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                            .map(|(h, _)| *h)
+                    };
+                    let pointer = ui.input(|i| i.pointer.hover_pos());
+                    let on_handle = st.dragging_value.is_some()
+                        || st.plot_transform.as_ref().zip(pointer).is_some_and(|(tf, p)| hit(tf, p).is_some());
                     let plot = Plot::new("motion_plot")
                         .height(ui.available_height().max(80.0))
                         .allow_scroll(false)
+                        .allow_drag(!on_handle)
                         .x_axis_label("t [s]")
                         .legend(egui_plot::Legend::default());
                     let resp = plot.show(ui, |plot_ui| {
@@ -1319,9 +1371,64 @@ impl ArticaraApp {
                         for &t in &key_times {
                             plot_ui.vline(VLine::new("", t).color(egui::Color32::from_gray(110)).style(LineStyle::dotted_dense()));
                         }
+                        for h in &handles {
+                            let active = st.dragging_value == Some((h.key, h.joint));
+                            let selected = st.selected_key == Some(h.key);
+                            plot_ui.points(
+                                Points::new("", vec![[h.t, h.y]])
+                                    .shape(MarkerShape::Diamond)
+                                    .radius(if active || selected { 5.5_f32 } else { 4.0_f32 })
+                                    .color(if active { egui::Color32::from_rgb(255, 210, 80) } else { series_color(h.color_index) })
+                                    .filled(true),
+                            );
+                        }
                         plot_ui.pointer_coordinate()
                     });
-                    if resp.response.clicked() {
+                    st.plot_transform = Some(resp.transform);
+                    let r = &resp.response;
+                    if r.drag_started() {
+                        let origin = ui.input(|i| i.pointer.press_origin());
+                        if let Some(h) = origin.and_then(|p| hit(&resp.transform, p)) {
+                            st.dragging_value = Some((h.key, h.joint));
+                            st.selected_key = Some(h.key);
+                            st.playing = false;
+                            seek = Some(h.t);
+                        }
+                    }
+                    if let (Some((k, ji)), Some(pos)) = (st.dragging_value, r.interact_pointer_pos()) {
+                        if r.dragged() {
+                            if let Some(h) = handles.iter().find(|h| h.key == k && h.joint == ji) {
+                                let joint = &model.joints[ji];
+                                let mut v = resp.transform.value_from_position(pos).y / h.scale;
+                                if joint.joint_type != "continuous" && joint.upper > joint.lower {
+                                    v = v.clamp(joint.lower, joint.upper);
+                                }
+                                let pose_name = model.sequences[seq_idx].steps[k].pose_name.clone();
+                                let joint_name = joint.name.clone();
+                                if let Some(p) = model.poses.iter_mut().find(|p| p.name == pose_name) {
+                                    p.angles.insert(joint_name.clone(), v);
+                                    // One undo entry per drag (same description).
+                                    edit = Some(format!("Drag '{pose_name}' {joint_name}"));
+                                }
+                                seek = Some(h.t);
+                            }
+                        }
+                    }
+                    if r.drag_stopped() {
+                        st.dragging_value = None;
+                    }
+                    if let Some(h) = pointer.filter(|_| r.hovered()).and_then(|p| hit(&resp.transform, p)) {
+                        let shared = model.sequences.iter().flat_map(|s| &s.steps).filter(|s| s.pose_name == model.sequences[seq_idx].steps[h.key].pose_name).count();
+                        r.clone().on_hover_text(format!(
+                            "Key {} · {} = {:.2}{}\nDrag up/down to change it{}",
+                            h.key,
+                            model.joints[h.joint].name,
+                            h.y,
+                            if h.scale != 1.0 { "°" } else { " m" },
+                            if shared > 1 { format!(" (pose used by {shared} steps: all change)") } else { String::new() }
+                        ));
+                    }
+                    if r.clicked() {
                         if let Some(p) = resp.inner {
                             st.playing = false;
                             seek = Some(p.x.clamp(0.0, duration));
@@ -1725,6 +1832,7 @@ fn runs_table(
                 ("issues", "During the motion (+ after it ended)"),
                 ("τ/max", "Peak |torque| ÷ declared effort during the motion"),
                 ("vel/max", "Peak |velocity| ÷ declared velocity during the motion"),
+                ("sat s", "Seconds some motor is at ≥ 95 % of its torque (whole run: motion, landing, settling)"),
                 ("track°", "Largest |q − plan|"),
                 ("tilt°", "Largest base tilt"),
                 ("", ""),
@@ -1770,6 +1878,15 @@ fn runs_table(
                 });
                 ratio(ui, run.summary.worst_torque, run.summary.worst_torque_after);
                 ratio(ui, run.summary.worst_velocity, run.summary.worst_velocity_after);
+                match run.summary.saturated_time {
+                    Some(t) => {
+                        let color = if t >= 0.1 { egui::Color32::from_rgb(240, 160, 40) } else { ui.visuals().text_color() };
+                        ui.colored_label(color, format!("{t:.2}"));
+                    }
+                    None => {
+                        ui.weak("—");
+                    }
+                }
                 match run.summary.tracking.first() {
                     Some(&(ji, e, _)) => {
                         ui.label(format!("{:.1}", e.to_degrees())).on_hover_text(&model.joints[ji].name);
