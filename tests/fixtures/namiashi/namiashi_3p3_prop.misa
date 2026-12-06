@@ -1854,6 +1854,166 @@ RR_hip_joint = 0.0
 RR_thigh_joint = 1.2999999999999998
 arm_pitch_joint = 0.0000000000000004440892098500626
 
+[[pose]]
+name = "jump_hw_crouch"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.04
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.52
+FR_calf_joint = -1.04
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.52
+RL_calf_joint = -1.04
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.52
+RR_calf_joint = -1.04
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.52
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_extend"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -0.5980000000000001
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.29900000000000004
+FR_calf_joint = -0.5980000000000001
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.29900000000000004
+RL_calf_joint = -0.5980000000000001
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.29900000000000004
+RR_calf_joint = -0.5980000000000001
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.29900000000000004
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_tuck"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.3
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.65
+FR_calf_joint = -1.3
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.65
+RL_calf_joint = -1.3
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.65
+RR_calf_joint = -1.3
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.65
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_land"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.0
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.5
+FR_calf_joint = -1.0
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.5
+RL_calf_joint = -1.0
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.5
+RR_calf_joint = -1.0
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.5
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_high_crouch"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.4300000000000002
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.7150000000000001
+FR_calf_joint = -1.4300000000000002
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.7150000000000001
+RL_calf_joint = -1.4300000000000002
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.7150000000000001
+RR_calf_joint = -1.4300000000000002
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.7150000000000001
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_high_extend"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -0.5980000000000001
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.29900000000000004
+FR_calf_joint = -0.5980000000000001
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.29900000000000004
+RL_calf_joint = -0.5980000000000001
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.29900000000000004
+RR_calf_joint = -0.5980000000000001
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.29900000000000004
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_high_tuck"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.3
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.65
+FR_calf_joint = -1.3
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.65
+RL_calf_joint = -1.3
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.65
+RR_calf_joint = -1.3
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.65
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_high_land"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.0
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.5
+FR_calf_joint = -1.0
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.5
+RL_calf_joint = -1.0
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.5
+RR_calf_joint = -1.0
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.5
+arm_pitch_joint = 0.0
+
 [[sequence]]
 name = "jump"
 
@@ -1870,6 +2030,57 @@ kind = "QuinticSmooth"
 [[sequence.steps]]
 pose_name = "constrain_2"
 duration = 0.1
+kind = "QuinticSmooth"
+
+[[sequence]]
+name = "jump_hw"
+
+[[sequence.steps]]
+pose_name = "jump_hw_crouch"
+duration = 0.6
+kind = "QuinticSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_crouch"
+duration = 0.3
+kind = "Linear"
+
+[[sequence.steps]]
+pose_name = "jump_hw_extend"
+duration = 0.1
+kind = "CubicSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_tuck"
+duration = 0.07639930441081554
+kind = "QuinticSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_land"
+duration = 0.4
+kind = "QuinticSmooth"
+
+[[sequence]]
+name = "jump_hw_high"
+
+[[sequence.steps]]
+pose_name = "jump_hw_high_crouch"
+duration = 0.6
+kind = "QuinticSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_high_extend"
+duration = 0.15
+kind = "CubicSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_high_tuck"
+duration = 0.07639930441081554
+kind = "QuinticSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_high_land"
+duration = 0.4
 kind = "QuinticSmooth"
 
 [home]

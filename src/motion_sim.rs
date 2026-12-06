@@ -31,6 +31,82 @@ pub struct Push {
     pub duration: f64,
 }
 
+/// Motor and controller effects real hardware has and the plain sim
+/// doesn't. With a model set, [`simulate`] runs its own joint PD each
+/// physics step (the same law as the built-in Position mode:
+/// `kp·(q* − q) + kv·(q̇* − q̇)`) and passes the result through these
+/// before it reaches the joint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotorModel {
+    /// Loop delay (s): sensing, bus and driver time. Where it bites is set
+    /// by [`Self::pd_on_motor`].
+    pub latency: f64,
+    /// Where the joint PD runs. `true`: in the servo itself (Dynamixel-
+    /// style), fast and local, so the delay only postpones the targets the
+    /// host sends. `false`: on the host, which reads the joints and sends
+    /// torques (direct-drive / QDD style), so the delay sits inside the
+    /// feedback loop and can destabilise it.
+    pub pd_on_motor: bool,
+    /// No-load speed as a multiple of each joint's `velocity` limit. The
+    /// torque a DC motor can deliver falls linearly with speed —
+    /// `effort` at standstill, 0 at no-load speed when driving, more
+    /// when braking — so fast moves have less torque than the flat limit
+    /// suggests. `None` = flat `effort` limit at any speed.
+    pub no_load_speed: Option<f64>,
+    /// Coulomb friction in the joint (gearbox, bearings) as a fraction of
+    /// its `effort`; always opposes motion.
+    pub friction: f64,
+}
+
+impl MotorModel {
+    /// No effects: the custom loop alone (for comparison with the
+    /// built-in controller).
+    pub fn ideal() -> Self {
+        Self { latency: 0.0, pd_on_motor: false, no_load_speed: None, friction: 0.0 }
+    }
+
+    /// A typical small-robot servo with its own PD: 5 ms command delay,
+    /// torque gone at the rated speed, friction 5 % of stall torque.
+    pub fn typical_servo() -> Self {
+        Self { latency: 0.005, pd_on_motor: true, no_load_speed: Some(1.0), friction: 0.05 }
+    }
+
+    /// The same motor driven in torque mode by a host-side PD: the 5 ms
+    /// delay is inside the feedback loop.
+    pub fn typical_torque_mode() -> Self {
+        Self { pd_on_motor: false, ..Self::typical_servo() }
+    }
+
+    fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.latency > 0.0 {
+            let path = if self.pd_on_motor { "command" } else { "feedback" };
+            parts.push(format!("{path} latency {:.0} ms", self.latency * 1e3));
+        }
+        if let Some(s) = self.no_load_speed {
+            parts.push(format!("τ–ω line @{s:.2}×v"));
+        }
+        if self.friction > 0.0 {
+            parts.push(format!("joint friction {:.0}%", self.friction * 100.0));
+        }
+        if parts.is_empty() { "ideal motors".into() } else { parts.join(", ") }
+    }
+
+    /// Torque range `[lo, hi]` a motor of stall torque `effort` and rated
+    /// speed `velocity` can deliver at joint speed `qd`.
+    pub fn torque_range(&self, effort: f64, velocity: f64, qd: f64) -> (f64, f64) {
+        match self.no_load_speed {
+            Some(s) if s > 0.0 && velocity > 0.0 && effort > 0.0 => {
+                let w0 = s * velocity;
+                let hi = (effort * (1.0 - qd / w0)).clamp(-effort, effort);
+                let lo = (-effort * (1.0 + qd / w0)).clamp(-effort, effort);
+                (lo, hi)
+            }
+            _ => (-effort, effort),
+        }
+    }
+}
+
 /// Conditions of one run. The defaults describe a nominal robot on a
 /// rubber-on-lab-floor ground with its motors' torque limits enforced.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +131,9 @@ pub struct RunConditions {
     pub push: Option<Push>,
     /// Physics step (s); `None` = MuJoCo's default.
     pub timestep: Option<f64>,
+    /// Hardware motor / controller effects; `None` = the built-in
+    /// controller with a flat torque limit.
+    pub motor: Option<MotorModel>,
 }
 
 impl Default for RunConditions {
@@ -71,6 +150,7 @@ impl Default for RunConditions {
             enforce_limits: true,
             push: None,
             timestep: None,
+            motor: None,
         }
     }
 }
@@ -109,6 +189,9 @@ impl RunConditions {
         if let Some(dt) = self.timestep {
             parts.push(format!("dt {:.1} ms", dt * 1e3));
         }
+        if let Some(m) = &self.motor {
+            parts.push(m.label());
+        }
         parts.join(", ")
     }
 }
@@ -124,6 +207,14 @@ pub enum SweepAxis {
     /// Push magnitudes (N) along `direction` (normalised), on the root link
     /// at plan time `at` for `duration`.
     Push { magnitudes: Vec<f64>, direction: [f64; 3], at: f64, duration: f64 },
+    /// Motor model fields, each applied on top of nominal's motor model
+    /// (or [`MotorModel::ideal`]): loop latency (s), no-load speed (×
+    /// `velocity`), joint friction (fraction of `effort`).
+    Latency(Vec<f64>),
+    /// The same latencies with the PD on the servo (command delay only).
+    ServoLatency(Vec<f64>),
+    NoLoadSpeed(Vec<f64>),
+    JointFriction(Vec<f64>),
 }
 
 /// One-factor-at-a-time sweep: `nominal` first, then `nominal` with each
@@ -153,6 +244,18 @@ pub fn one_at_a_time(nominal: &RunConditions, axes: &[SweepAxis]) -> Vec<RunCond
                     })
                     .collect()
             }
+            SweepAxis::Latency(v) => v.iter().map(|&x| with_motor(nominal, |m| m.latency = x)).collect(),
+            SweepAxis::ServoLatency(v) => v
+                .iter()
+                .map(|&x| {
+                    with_motor(nominal, |m| {
+                        m.latency = x;
+                        m.pd_on_motor = true;
+                    })
+                })
+                .collect(),
+            SweepAxis::NoLoadSpeed(v) => v.iter().map(|&x| with_motor(nominal, |m| m.no_load_speed = Some(x))).collect(),
+            SweepAxis::JointFriction(v) => v.iter().map(|&x| with_motor(nominal, |m| m.friction = x)).collect(),
         };
         // Skip values equal to nominal (already run).
         out.extend(variants.into_iter().filter(|c| c != nominal));
@@ -160,8 +263,15 @@ pub fn one_at_a_time(nominal: &RunConditions, axes: &[SweepAxis]) -> Vec<RunCond
     out
 }
 
+fn with_motor(nominal: &RunConditions, f: impl FnOnce(&mut MotorModel)) -> RunConditions {
+    let mut m = nominal.motor.clone().unwrap_or_else(MotorModel::ideal);
+    f(&mut m);
+    RunConditions { motor: Some(m), ..nominal.clone() }
+}
+
 /// Run `seq` from `start_q` under `cond` and record it (plan time: 0 = the
-/// sequence starts). The model is not modified.
+/// sequence starts at the joints — for an on-board-PD servo, one command
+/// latency after the host sends it). The model is not modified.
 pub fn simulate(
     model: &RobotModel,
     seq: &Sequence,
@@ -202,7 +312,13 @@ pub fn simulate(
     let end = cond.settle + duration + cond.tail;
     let frames = (end / dt).ceil() as usize;
     sim.set_trace_max(frames + 10);
-    sim.start_sequence(anim, seq.name.clone());
+    if cond.motor.is_none() {
+        sim.start_sequence(anim.clone(), seq.name.clone());
+    }
+    // Custom loop state: joints it drives, and commands in flight.
+    let movable = motion::movable_joints(&work);
+    let delay = cond.motor.as_ref().map_or(0, |m| (m.latency / dt).round() as usize);
+    let mut in_flight: std::collections::VecDeque<Vec<f64>> = std::collections::VecDeque::new();
 
     let push_link = cond.push.as_ref().map(|p| p.link.clone().unwrap_or_else(|| work.root_link.clone()));
     let mut pushed = false;
@@ -213,13 +329,54 @@ pub fn simulate(
                 pushed = true;
             }
         }
+        if let Some(motor) = &cond.motor {
+            let t = k as f64 * dt;
+            let state: Vec<Option<(f64, f64)>> = work.joints.iter().map(|j| sim.joint_q_qd(&j.name)).collect();
+            let pd = |t: f64, state: &[Option<(f64, f64)>]| {
+                let (q_ref, qd_ref) = (anim.evaluate(t.max(0.0)), anim.evaluate_velocity(t.max(0.0)));
+                let mut cmd = vec![0.0; work.joints.len()];
+                for &ji in &movable {
+                    if let Some((q, qd)) = state[ji] {
+                        let j = &work.joints[ji];
+                        cmd[ji] = j.actuator_kp * (q_ref[ji] - q) + j.actuator_kv * (qd_ref[ji] - qd);
+                    }
+                }
+                cmd
+            };
+            let mut tau = if motor.pd_on_motor {
+                // The servo closes its loop on the live state; only the
+                // targets arrive late.
+                pd(t - delay as f64 * dt, &state)
+            } else {
+                // The host's torque, computed from what it read, reaches
+                // the joint `delay` steps later (held at 0 until then).
+                in_flight.push_back(pd(t, &state));
+                if in_flight.len() > delay { in_flight.pop_front().unwrap_or_default() } else { vec![0.0; work.joints.len()] }
+            };
+            for &ji in &movable {
+                let Some((_, qd)) = state[ji] else { continue };
+                let j = &work.joints[ji];
+                if cond.enforce_limits && j.effort > 0.0 {
+                    let (lo, hi) = motor.torque_range(j.effort, j.velocity, qd);
+                    tau[ji] = tau[ji].clamp(lo, hi);
+                }
+                // Coulomb friction, smoothed through zero speed.
+                tau[ji] -= motor.friction * j.effort * (qd / 0.05).clamp(-1.0, 1.0);
+            }
+            sim.set_wbc_torques(&tau);
+        }
         sim.step_n_frames(&mut work, 1, cond.enforce_limits);
     }
 
     let (mut times, mut q, mut qd, mut tau, mut base_z, mut tilt) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for f in sim.trace().filter(|f| f.time >= cond.settle) {
-        times.push(f.time - cond.settle);
+    // Plan time 0 is when the motion starts at the joint. A servo that
+    // runs its own PD gets each target `latency` late and follows it that
+    // late — expected, not a tracking error — so its record starts then.
+    let start = cond.settle
+        + cond.motor.as_ref().filter(|m| m.pd_on_motor).map_or(0.0, |m| (m.latency / dt).round() * dt);
+    for f in sim.trace().filter(|f| f.time >= start) {
+        times.push(f.time - start);
         q.push(f.q.clone());
         qd.push(f.qvel.clone());
         tau.push(f.tau.clone());

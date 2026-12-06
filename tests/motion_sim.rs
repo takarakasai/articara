@@ -132,23 +132,77 @@ fn export_with_recorded_feedforward_from_a_mujoco_run() {
     assert!(rows.iter().all(|r| r[col].abs() <= effort * 1.001));
 }
 
-/// `jump_hw` is `jump` tuned for the real robot by `examples/jump_tune.rs`:
-/// within every joint's range and velocity in plan, and passing the
-/// criteria in a motor-limited MuJoCo run — where the original fails.
+/// `jump_hw` / `jump_hw_high` are `jump` tuned for the real robot by
+/// `examples/jump_tune.rs`, on the 3.3 kg hardware models (both mass
+/// distributions) driven by typical on-board-PD servos: within every
+/// joint's range and velocity in plan, and passing the criteria (tracking
+/// ≤ 15° / ≤ 20°) in MuJoCo — where the original fails.
 #[test]
-fn jump_hw_is_feasible_where_jump_is_not() {
-    let model = namiashi();
-    let criteria = articara::motion_run::Criteria::default();
-    let check = |name: &str| {
-        let seq = model.sequences.iter().find(|s| s.name == name).unwrap().clone();
-        let plan = articara::motion::Trajectory::from_sequence(&model, &seq, &model.joint_positions).unwrap();
-        let plan_issues = articara::motion::check(&model, &articara::motion::sample_series(&model, &plan, 0.005)).len();
-        let run = simulate(&model, &seq, &model.joint_positions, &RunConditions::default(), name).unwrap();
-        (plan_issues, RunSummary::new(&model, &run, Some(&plan)).verdict(&criteria))
+fn jump_hw_is_feasible_on_the_real_robot_where_jump_is_not() {
+    use articara::motion_run::Criteria;
+    use articara::motion_sim::MotorModel;
+    let servo = RunConditions { motor: Some(MotorModel::typical_servo()), ..Default::default() };
+    for fixture in ["namiashi_3p3_hip.misa", "namiashi_3p3_prop.misa"] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/namiashi").join(fixture);
+        let model = RobotModel::from_misa(&path).unwrap();
+        let check = |name: &str, criteria: &Criteria| {
+            let seq = model.sequences.iter().find(|s| s.name == name).unwrap().clone();
+            let plan = articara::motion::Trajectory::from_sequence(&model, &seq, &model.joint_positions).unwrap();
+            let plan_issues = articara::motion::check(&model, &articara::motion::sample_series(&model, &plan, 0.005)).len();
+            let run = simulate(&model, &seq, &model.joint_positions, &servo, name).unwrap();
+            (plan_issues, RunSummary::new(&model, &run, Some(&plan)).verdict(criteria))
+        };
+        let strict = Criteria { max_tracking: 15f64.to_radians(), ..Criteria::default() };
+        let loose = Criteria { max_tracking: 20f64.to_radians(), ..Criteria::default() };
+        for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose)] {
+            let (plan_issues, verdict) = check(name, criteria);
+            assert_eq!(plan_issues, 0, "{fixture} {name}");
+            assert!(verdict.is_empty(), "{fixture} {name}: {verdict:?}");
+        }
+        let (plan_issues, verdict) = check("jump", &strict);
+        assert!(plan_issues > 0 && !verdict.is_empty(), "{fixture}");
+    }
+}
+
+#[test]
+fn motor_model_torque_speed_line() {
+    use articara::motion_sim::MotorModel;
+    let m = MotorModel { no_load_speed: Some(1.0), ..MotorModel::ideal() };
+    // Stall: full effort both ways.
+    assert_eq!(m.torque_range(2.0, 10.0, 0.0), (-2.0, 2.0));
+    // Half speed forward: half torque to keep driving, full to brake.
+    assert_eq!(m.torque_range(2.0, 10.0, 5.0), (-2.0, 1.0));
+    // At / past no-load speed nothing is left to drive with.
+    assert_eq!(m.torque_range(2.0, 10.0, 10.0), (-2.0, 0.0));
+    assert_eq!(m.torque_range(2.0, 10.0, -5.0), (-1.0, 2.0));
+    assert_eq!(MotorModel::ideal().torque_range(2.0, 10.0, 5.0), (-2.0, 2.0));
+}
+
+/// The custom control loop with no effects tracks like the built-in
+/// controller, and each hardware effect only makes it worse.
+#[test]
+fn motor_effects_degrade_tracking_from_the_ideal_loop() {
+    use articara::motion_sim::MotorModel;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/namiashi/namiashi_3p3_hip.misa");
+    let model = RobotModel::from_misa(&path).unwrap();
+    let seq = model.sequences.iter().find(|s| s.name == "jump_hw").unwrap().clone();
+    let plan = articara::motion::Trajectory::from_sequence(&model, &seq, &model.joint_positions).unwrap();
+    let track = |motor: Option<MotorModel>| {
+        let cond = RunConditions { motor, ..Default::default() };
+        let run = simulate(&model, &seq, &model.joint_positions, &cond, "m").unwrap();
+        RunSummary::new(&model, &run, Some(&plan)).tracking[0].1.to_degrees()
     };
-    let (plan_issues, verdict) = check("jump_hw");
-    assert_eq!(plan_issues, 0);
-    assert!(verdict.is_empty(), "{verdict:?}");
-    let (plan_issues, verdict) = check("jump");
-    assert!(plan_issues > 0 && !verdict.is_empty());
+    let builtin = track(None);
+    let ideal = track(Some(MotorModel::ideal()));
+    assert!((ideal - builtin).abs() < 2.0, "ideal loop {ideal:.2}° vs built-in {builtin:.2}°");
+    let late = track(Some(MotorModel { latency: 0.02, ..MotorModel::ideal() }));
+    let curve = track(Some(MotorModel { no_load_speed: Some(1.0), ..MotorModel::ideal() }));
+    assert!(late > ideal && curve > ideal, "ideal {ideal:.2}°, 20 ms {late:.2}°, τ–ω {curve:.2}°");
+    // A delay in front of an on-servo PD only postpones the targets: far
+    // milder than the same delay inside a host-side feedback loop.
+    let servo = track(Some(MotorModel { latency: 0.02, pd_on_motor: true, ..MotorModel::ideal() }));
+    assert!(servo < late, "servo-side 20 ms {servo:.2}° vs host-side {late:.2}°");
+    // And with the record aligned to when the targets arrive, a pure
+    // command delay leaves tracking as it was without one.
+    assert!((servo - ideal).abs() < 1.0, "servo-side 20 ms {servo:.2}° vs ideal {ideal:.2}°");
 }
