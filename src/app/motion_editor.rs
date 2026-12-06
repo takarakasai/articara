@@ -98,9 +98,36 @@ struct RunEntry {
     overlay: bool,
 }
 
+/// How the joints' motors are simulated in MuJoCo runs and sweeps.
+#[cfg(feature = "mujoco")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MotorChoice {
+    /// The live sim's own controller, flat torque limit, no delay.
+    Builtin,
+    /// Position servo with the PD on board (Dynamixel-style).
+    Servo,
+    /// Torque-mode motor, PD on the host (delay inside the loop).
+    HostPd,
+}
+
+#[cfg(feature = "mujoco")]
+impl MotorChoice {
+    fn label(self) -> &'static str {
+        match self {
+            MotorChoice::Builtin => "Motors: built-in",
+            MotorChoice::Servo => "Motors: servo (PD in motor)",
+            MotorChoice::HostPd => "Motors: PD on host",
+        }
+    }
+}
+
 /// Values of the robustness sweep, as typed (comma-separated lists).
 #[cfg(feature = "mujoco")]
 struct SweepForm {
+    /// Motor-model axes (used only with a motor model selected).
+    latency_ms: String,
+    no_load: String,
+    joint_friction_pct: String,
     friction: String,
     kp: String,
     kv: String,
@@ -116,6 +143,9 @@ struct SweepForm {
 impl Default for SweepForm {
     fn default() -> Self {
         Self {
+            latency_ms: "10, 20".into(),
+            no_load: "0.8, 1.5".into(),
+            joint_friction_pct: "10".into(),
             friction: "0.4, 1.0".into(),
             kp: "0.7, 1.4".into(),
             kv: "0.5, 2.0".into(),
@@ -130,7 +160,9 @@ impl Default for SweepForm {
 
 #[cfg(feature = "mujoco")]
 impl SweepForm {
-    fn axes(&self) -> Result<Vec<articara::motion_sim::SweepAxis>, String> {
+    /// Sweep axes; `motor` = the motor model runs use (`None` = built-in,
+    /// which has no motor axes to vary).
+    fn axes(&self, motor: Option<&articara::motion_sim::MotorModel>) -> Result<Vec<articara::motion_sim::SweepAxis>, String> {
         use articara::motion_sim::SweepAxis;
         let list = |name: &str, text: &str| -> Result<Vec<f64>, String> {
             text.split(',')
@@ -139,14 +171,24 @@ impl SweepForm {
                 .map(|t| t.parse::<f64>().map_err(|_| format!("{name}: '{t}' is not a number")))
                 .collect()
         };
-        Ok(vec![
+        let mut motor_axes = Vec::new();
+        if let Some(m) = motor {
+            let ms: Vec<f64> = list("latency", &self.latency_ms)?.into_iter().map(|v| v / 1e3).collect();
+            motor_axes.push(if m.pd_on_motor { SweepAxis::ServoLatency(ms) } else { SweepAxis::Latency(ms) });
+            motor_axes.push(SweepAxis::NoLoadSpeed(list("no-load", &self.no_load)?));
+            let pct: Vec<f64> = list("joint friction", &self.joint_friction_pct)?.into_iter().map(|v| v / 100.0).collect();
+            motor_axes.push(SweepAxis::JointFriction(pct));
+        }
+        let mut axes = vec![
             SweepAxis::GroundFriction(list("friction", &self.friction)?),
             SweepAxis::KpScale(list("kp", &self.kp)?),
             SweepAxis::KvScale(list("kv", &self.kv)?),
             SweepAxis::DampingScale(list("damping", &self.damping)?),
             SweepAxis::EffortScale(list("effort", &self.effort)?),
             SweepAxis::Push { magnitudes: list("push", &self.push)?, direction: self.push_dir, at: self.push_at, duration: 0.1 },
-        ])
+        ];
+        axes.extend(motor_axes);
+        Ok(axes)
     }
 }
 
@@ -154,6 +196,8 @@ impl SweepForm {
 #[cfg(feature = "mujoco")]
 struct SweepJob {
     rx: std::sync::mpsc::Receiver<Result<RunRecord, String>>,
+    /// A single "Run in MuJoCo" with a motor model, not a sweep.
+    single: bool,
     total: usize,
     received: usize,
     /// Run ids of this sweep, to report on when it's done.
@@ -231,6 +275,15 @@ pub(super) struct MotionEditorState {
     #[cfg_attr(not(feature = "mujoco"), allow(dead_code))]
     run_base: RunBase,
     #[cfg(feature = "mujoco")]
+    motor_choice: MotorChoice,
+    /// Motor-model values for `Servo` / `HostPd` (`pd_on_motor` follows
+    /// the choice).
+    #[cfg(feature = "mujoco")]
+    motor: articara::motion_sim::MotorModel,
+    /// Scrubbing shows the selected run's recorded joints instead of the
+    /// plan.
+    preview_run: bool,
+    #[cfg(feature = "mujoco")]
     recording: Option<Recording>,
     runs: Vec<RunEntry>,
     next_run_id: usize,
@@ -277,6 +330,11 @@ impl Default for MotionEditorState {
             run_requested: false,
             run_base: RunBase::Ground,
             #[cfg(feature = "mujoco")]
+            motor_choice: MotorChoice::Builtin,
+            #[cfg(feature = "mujoco")]
+            motor: articara::motion_sim::MotorModel::typical_servo(),
+            preview_run: false,
+            #[cfg(feature = "mujoco")]
             recording: None,
             runs: Vec::new(),
             next_run_id: 1,
@@ -298,6 +356,31 @@ impl Default for MotionEditorState {
 }
 
 impl MotionEditorState {
+    /// The motor model runs use, from the toolbar choice.
+    #[cfg(feature = "mujoco")]
+    fn motor_model(&self) -> Option<articara::motion_sim::MotorModel> {
+        match self.motor_choice {
+            MotorChoice::Builtin => None,
+            MotorChoice::Servo => Some(articara::motion_sim::MotorModel { pd_on_motor: true, ..self.motor.clone() }),
+            MotorChoice::HostPd => Some(articara::motion_sim::MotorModel { pd_on_motor: false, ..self.motor.clone() }),
+        }
+    }
+
+    /// Conditions of a run / sweep nominal from the toolbar.
+    #[cfg(feature = "mujoco")]
+    fn run_conditions(&self) -> articara::motion_sim::RunConditions {
+        use articara::motion_sim::{RunConditions, Support};
+        RunConditions {
+            support: match self.run_base {
+                RunBase::Ground => Support::Ground,
+                RunBase::Fixed => Support::Fixed,
+            },
+            settle: self.settle,
+            motor: self.motor_model(),
+            ..Default::default()
+        }
+    }
+
     /// Keep `record`, summarised against the plan it ran (its snapshot) or,
     /// lacking one, the plan currently open.
     fn add_run(&mut self, model: &articara::robot::RobotModel, record: RunRecord) -> &RunEntry {
@@ -436,6 +519,25 @@ impl ArticaraApp {
     #[cfg(feature = "mujoco")]
     fn motion_run_in_mujoco(&mut self) {
         let Some(seq_idx) = self.motion.sequence else { return };
+        if self.motion.motor_choice != MotorChoice::Builtin {
+            // The motor model needs its own control loop: run headless on
+            // a worker thread; the result lands in the Runs table.
+            let Some(model) = self.model.as_ref() else { return };
+            let Some(seq) = model.sequences.get(seq_idx).cloned() else { return };
+            let start_q = self.motion.start_q.clone().unwrap_or_else(|| model.joint_positions.clone());
+            let cond = self.motion.run_conditions();
+            let name = format!("run {}", self.motion.next_run_id);
+            let model = model.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(articara::motion_sim::simulate(&model, &seq, &start_q, &cond, name));
+            });
+            self.motion.sweep_job = Some(SweepJob { rx, single: true, total: 1, received: 0, ids: Vec::new() });
+            self.motion.playing = false;
+            self.motion.tab = ResultTab::Runs;
+            self.status_message = format!("MuJoCo: running '{}' with {} (headless)…", self.model.as_ref().map_or("", |m| &m.sequences[seq_idx].name), self.motion.run_conditions().label());
+            return;
+        }
         self.stop_dynamics_sim();
         let Some(model) = self.model.as_mut() else { return };
         let start_q = self.motion.start_q.clone().unwrap_or_else(|| model.joint_positions.clone());
@@ -582,6 +684,9 @@ impl ArticaraApp {
                     ("damping ×", &mut f.damping, "Scale on passive joint damping"),
                     ("effort ×", &mut f.effort, "Scale on motor torque limits (weak / hot motors)"),
                     ("push [N]", &mut f.push, "Push on the root link for 0.1 s"),
+                    ("delay [ms]", &mut f.latency_ms, "Loop delay (motor model only)"),
+                    ("τ=0 @ ×v", &mut f.no_load, "No-load speed × velocity limit (motor model only)"),
+                    ("joint fric [%]", &mut f.joint_friction_pct, "Joint friction, % of stall torque (motor model only)"),
                 ] {
                     ui.label(label).on_hover_text(tip);
                     ui.text_edit_singleline(text);
@@ -610,9 +715,18 @@ impl ArticaraApp {
                 }
                 ui.label("and no limit issues during the motion");
             });
-            match st.sweep_form.axes() {
+            let motor = st.motor_model();
+            ui.label(
+                egui::RichText::new(match &motor {
+                    Some(_) => "Nominal uses the toolbar's motor model; the delay / τ=0 / joint-friction rows vary it.",
+                    None => "Built-in motors: the delay / τ=0 / joint-friction rows are ignored (pick a motor model in the toolbar).",
+                })
+                .small()
+                .weak(),
+            );
+            match st.sweep_form.axes(motor.as_ref()) {
                 Ok(axes) => {
-                    let n = articara::motion_sim::one_at_a_time(&Default::default(), &axes).len();
+                    let n = articara::motion_sim::one_at_a_time(&st.run_conditions(), &axes).len();
                     match &st.sweep_job {
                         Some(job) => {
                             ui.add(egui::ProgressBar::new(job.received as f32 / job.total.max(1) as f32).text(format!("{}/{}", job.received, job.total)));
@@ -634,24 +748,17 @@ impl ArticaraApp {
 
     #[cfg(feature = "mujoco")]
     fn motion_start_sweep(&mut self) {
-        use articara::motion_sim::{RunConditions, Support, one_at_a_time, simulate};
+        use articara::motion_sim::{RunConditions, one_at_a_time, simulate};
         let (Some(model), Some(seq_idx)) = (self.model.as_ref(), self.motion.sequence) else { return };
         let Some(seq) = model.sequences.get(seq_idx).cloned() else { return };
-        let axes = match self.motion.sweep_form.axes() {
+        let axes = match self.motion.sweep_form.axes(self.motion.motor_model().as_ref()) {
             Ok(a) => a,
             Err(e) => {
                 self.status_message = format!("Sweep: {e}");
                 return;
             }
         };
-        let nominal = RunConditions {
-            support: match self.motion.run_base {
-                RunBase::Ground => Support::Ground,
-                RunBase::Fixed => Support::Fixed,
-            },
-            settle: self.motion.settle,
-            ..Default::default()
-        };
+        let nominal: RunConditions = self.motion.run_conditions();
         let conds = one_at_a_time(&nominal, &axes);
         let start_q = self.motion.start_q.clone().unwrap_or_else(|| model.joint_positions.clone());
         let model = model.clone();
@@ -669,7 +776,7 @@ impl ArticaraApp {
                 }
             }
         });
-        self.motion.sweep_job = Some(SweepJob { rx, total, received: 0, ids: Vec::new() });
+        self.motion.sweep_job = Some(SweepJob { rx, single: false, total, received: 0, ids: Vec::new() });
         self.motion.tab = ResultTab::Runs;
         self.status_message = format!("Sweep: running {total} conditions…");
     }
@@ -679,6 +786,7 @@ impl ArticaraApp {
         let Some(model) = self.model.as_ref() else { return };
         let st = &mut self.motion;
         let Some(job) = st.sweep_job.as_mut() else { return };
+        let single = job.single;
         let mut results = Vec::new();
         while let Ok(r) = job.rx.try_recv() {
             results.push(r);
@@ -692,7 +800,7 @@ impl ArticaraApp {
                     let id = st.add_run(model, record).id;
                     if let Some(e) = st.runs.iter_mut().find(|e| e.id == id) {
                         // Many runs: keep the plot readable.
-                        e.overlay = false;
+                        e.overlay = single;
                     }
                     new_ids.push(id);
                 }
@@ -713,7 +821,18 @@ impl ArticaraApp {
                 .filter(|r| !r.summary.verdict(&st.criteria).is_empty())
                 .map(|r| r.record.name.clone())
                 .collect();
-            self.status_message = if fails.is_empty() {
+            self.status_message = if single {
+                match st.runs.iter().find(|r| job.ids.contains(&r.id)) {
+                    Some(run) => format!(
+                        "MuJoCo {} done: {} issue(s), max tracking error {:.1}°, max tilt {:.0}°",
+                        run.record.name,
+                        run.summary.issues.len(),
+                        run.summary.tracking.first().map_or(0.0, |t| t.1.to_degrees()),
+                        run.summary.max_tilt.unwrap_or(0.0).to_degrees()
+                    ),
+                    None => self.status_message.clone(),
+                }
+            } else if fails.is_empty() {
                 format!("Sweep: all {} conditions pass", job.ids.len())
             } else {
                 format!("Sweep: {}/{} pass — fails: {}", job.ids.len() - fails.len(), job.ids.len(), fails.join(", "))
@@ -802,7 +921,7 @@ impl ArticaraApp {
             #[cfg(feature = "mujoco")]
             {
                 ui.separator();
-                let recording = st.recording.is_some();
+                let recording = st.recording.is_some() || st.sweep_job.is_some();
                 let has_steps = st.sequence.and_then(|i| model.sequences.get(i)).is_some_and(|s| !s.steps.is_empty());
                 if ui
                     .add_enabled(!recording && has_steps, egui::Button::new("🦾 Run in MuJoCo"))
@@ -824,7 +943,37 @@ impl ArticaraApp {
                     });
                 ui.add(egui::DragValue::new(&mut st.settle).range(0.0..=5.0).speed(0.05).prefix("settle ").suffix(" s"))
                     .on_hover_text("Hold the start pose this long before the sequence starts (lets a legged robot land)");
-                if recording {
+                egui::ComboBox::from_id_salt("motion_motor")
+                    .selected_text(st.motor_choice.label())
+                    .show_ui(ui, |ui| {
+                        for (c, tip) in [
+                            (MotorChoice::Builtin, "The live sim's controller: flat torque limit, no delay. Runs animate in the viewport."),
+                            (MotorChoice::Servo, "Position servo running its own PD (Dynamixel-style): the delay only postpones targets. Runs headless."),
+                            (MotorChoice::HostPd, "Torque-mode motor with the PD on the host: the delay sits inside the feedback loop. Runs headless."),
+                        ] {
+                            ui.selectable_value(&mut st.motor_choice, c, c.label()).on_hover_text(tip);
+                        }
+                    });
+                if st.motor_choice != MotorChoice::Builtin {
+                    let m = &mut st.motor;
+                    let mut ms = m.latency * 1e3;
+                    if ui.add(egui::DragValue::new(&mut ms).range(0.0..=100.0).speed(0.5).suffix(" ms")).on_hover_text("Loop delay").changed() {
+                        m.latency = ms / 1e3;
+                    }
+                    let mut no_load = m.no_load_speed.unwrap_or(0.0);
+                    if ui
+                        .add(egui::DragValue::new(&mut no_load).range(0.0..=5.0).speed(0.02).prefix("τ=0 @").suffix("×v"))
+                        .on_hover_text("Speed at which a motor's torque falls to 0, × the joint's velocity limit (0 = flat torque limit)")
+                        .changed()
+                    {
+                        m.no_load_speed = (no_load > 0.0).then_some(no_load);
+                    }
+                    let mut pct = m.friction * 100.0;
+                    if ui.add(egui::DragValue::new(&mut pct).range(0.0..=50.0).speed(0.5).prefix("fric ").suffix(" %")).on_hover_text("Joint friction, % of stall torque").changed() {
+                        m.friction = pct / 100.0;
+                    }
+                }
+                if recording || st.sweep_job.as_ref().is_some_and(|j| j.single) {
                     ui.spinner();
                 }
             }
@@ -1194,6 +1343,8 @@ impl ArticaraApp {
                     {
                         st.sweep_open = true;
                     }
+                    ui.checkbox(&mut st.preview_run, "▶ show run")
+                        .on_hover_text("Scrubbing / playing shows the selected run's recorded joint angles instead of the plan");
                     if ui
                         .small_button("📂 Load…")
                         .on_hover_text("Load a run CSV: a saved run, or a hardware log with a time column and one column per joint")
@@ -1319,8 +1470,24 @@ impl ArticaraApp {
             st.time = t.clamp(0.0, duration);
             // While MuJoCo runs, it owns the joints; only the playhead moves.
             if !st.sim_active {
+                let run = st
+                    .selected_run
+                    .filter(|_| st.preview_run)
+                    .and_then(|id| st.runs.iter().find(|r| r.id == id))
+                    .filter(|r| r.record.sequence == model.sequences[seq_idx].name);
                 model.joint_positions = traj.sample(st.time).0;
-                model.enforce_mimic();
+                if let Some(run) = run {
+                    // The run's recorded angles at this time, by joint name.
+                    let rec = &run.record;
+                    let k = rec.times.partition_point(|&x| x <= st.time).saturating_sub(1);
+                    for (ji, j) in model.joints.iter().enumerate() {
+                        if let Some(v) = rec.column(&j.name).map(|c| rec.q[c][k]).filter(|v| v.is_finite()) {
+                            model.joint_positions[ji] = v;
+                        }
+                    }
+                } else {
+                    model.enforce_mimic();
+                }
             }
         }
         edit
