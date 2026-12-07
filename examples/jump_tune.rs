@@ -37,10 +37,13 @@
 //! `jump_hw_high` through the motor-model sweep (loop latency, torque–speed
 //! line, joint friction; `motion_sim::MotorModel`).
 //!
-//! `--land` keeps the fixtures' takeoffs and only searches the landing
-//! (reach out before touchdown, yield into an absorb timed to the
+//! `--land` keeps the fixtures' takeoffs and only searches what follows:
+//! the tuck's speed and the landing (reach out before touchdown, yield into an absorb timed to the
 //! touchdown, stand up slowly) for the least motor saturation after the
 //! apex; the full search does the same to its winners.
+//!
+//! `--pareto` prints, instead of choosing, the trade-off between height
+//! and robustness (conditions passed) over every feasible takeoff.
 //!
 //! `--write` puts both sequences (poses `<sequence>_*`) into the two 3.3 kg
 //! fixtures, replacing earlier ones, and leaves the original `jump` alone.
@@ -353,6 +356,10 @@ fn insert_sequence(text: &str, poses: &[NamedPose], seq: &Sequence) -> Result<St
 /// (riding the impact down instead of stopping it), then stand up slowly.
 #[derive(Clone, Debug)]
 struct Landing {
+    /// Tuck speed: fraction of the joints' velocity limit. A servo with a
+    /// torque–speed line lags a fast tuck (harmless in the air, but it is
+    /// the run's worst tracking error).
+    tuck_speed: f64,
     /// Leg extension held for touchdown (crouch scale).
     reach: f64,
     /// Deepest point of the absorb (crouch scale).
@@ -363,28 +370,31 @@ struct Landing {
     t_recover: f64,
 }
 
-/// Steps up to and including the tuck: the takeoff `tune_landing` keeps.
+/// Steps before the tuck: the takeoff `tune_landing` keeps.
 fn takeoff(seq: &Sequence) -> Vec<SequenceStep> {
-    let end = seq.steps.iter().position(|s| s.pose_name.ends_with("_tuck")).map_or(seq.steps.len(), |i| i + 1);
+    let end = seq.steps.iter().position(|s| s.pose_name.ends_with("_tuck")).unwrap_or(seq.steps.len());
     seq.steps[..end].to_vec()
 }
 
-/// `takeoff` + the landing; `hold` = seconds in `reach` before the absorb.
+/// `takeoff` + tuck + the landing; `hold` = seconds in `reach` before the absorb.
 fn with_landing(model: &RobotModel, name: &str, base: &[NamedPose], up: &[SequenceStep], l: &Landing, hold: f64) -> (Vec<NamedPose>, Sequence) {
     let tuck = base.iter().find(|p| p.name == format!("{name}_tuck")).expect("tuck pose");
+    let last = up.last().and_then(|s| base.iter().find(|p| p.name == s.pose_name)).expect("takeoff pose");
+    let t_tuck = safe_duration(model, last, tuck, l.tuck_speed, peak_factor(InterpolationKind::QuinticSmooth)).max(0.05);
     let reach = leg_pose(&format!("{name}_reach"), 1.3 * l.reach, -2.6 * l.reach);
     let absorb = leg_pose(&format!("{name}_absorb"), 1.3 * l.absorb, -2.6 * l.absorb);
     let land = leg_pose(&format!("{name}_land"), 0.5, -1.0);
     let t_reach = safe_duration(model, tuck, &reach, 0.8, peak_factor(InterpolationKind::QuinticSmooth)).max(0.05);
     let step = |pose: &NamedPose, duration: f64, kind| SequenceStep { pose_name: pose.name.clone(), duration, kind };
     let mut steps = up.to_vec();
+    steps.push(step(tuck, t_tuck, InterpolationKind::QuinticSmooth));
     steps.push(step(&reach, t_reach, InterpolationKind::QuinticSmooth));
     if hold > 0.005 {
         steps.push(step(&reach, hold, InterpolationKind::Linear));
     }
     steps.push(step(&absorb, l.t_absorb, InterpolationKind::CubicSmooth));
     steps.push(step(&land, l.t_recover, InterpolationKind::QuinticSmooth));
-    let mut poses: Vec<NamedPose> = base.iter().filter(|p| up.iter().any(|s| s.pose_name == p.name)).cloned().collect();
+    let mut poses: Vec<NamedPose> = base.iter().filter(|p| p.name == tuck.name || up.iter().any(|s| s.pose_name == p.name)).cloned().collect();
     poses.extend([reach, absorb, land]);
     (poses, Sequence { name: name.into(), steps })
 }
@@ -412,18 +422,19 @@ fn tune_landing(
     );
     let mut results = Vec::new();
     let mut fails: BTreeMap<String, usize> = BTreeMap::new();
-    for reach in [0.2, 0.3, 0.4, 0.5] {
+    for (tuck_speed, reach) in [0.8, 0.6, 0.45].into_iter().flat_map(|v| [0.3, 0.4, 0.5].map(|r| (v, r))) {
         // Probe: hold the reach long enough to see where the feet touch down.
-        let probe = Landing { reach, absorb: 0.5, t_absorb: 0.3, offset: 0.0, t_recover: 0.5 };
+        let probe = Landing { tuck_speed, reach, absorb: 0.5, t_absorb: 0.3, offset: 0.0, t_recover: 0.5 };
         let (poses, pseq) = with_landing(&models[0], name, base, &up, &probe, 0.6);
         let p = evaluate_all(models, &poses, &pseq, nominal)?;
         let tds: Vec<f64> = p.scores.iter().filter_map(|s| s.touchdown).collect();
         if tds.len() != models.len() {
-            println!("  reach {reach}: no touchdown seen, skipped");
+            println!("  tuck {tuck_speed} reach {reach}: no touchdown seen, skipped");
             continue;
         }
         let td = tds.iter().sum::<f64>() / tds.len() as f64;
-        let t_reach = pseq.steps[up.len()].duration;
+        // Tuck + reach.
+        let t_reach = pseq.steps[up.len()].duration + pseq.steps[up.len() + 1].duration;
         for absorb in [0.5, 0.6, 0.75] {
             for t_absorb in [0.06, 0.1, 0.2] {
                 let mut holds = Vec::new();
@@ -434,8 +445,8 @@ fn tune_landing(
                         continue;
                     }
                     holds.push(hold);
-                    for t_recover in [0.6, 1.0] {
-                        let l = Landing { reach, absorb, t_absorb, offset, t_recover };
+                    for t_recover in [0.6] {
+                        let l = Landing { tuck_speed, reach, absorb, t_absorb, offset, t_recover };
                         let (poses, cseq) = with_landing(&models[0], name, base, &up, &l, hold);
                         let m = evaluate_all(models, &poses, &cseq, nominal)?;
                         if !m.passes(criteria) {
@@ -457,10 +468,11 @@ fn tune_landing(
     }
     results.sort_by(|a, b| a.2.land_sat().total_cmp(&b.2.land_sat()));
     println!("  {} landings pass (clearance ≥ 90 % of now); least saturated:", results.len());
-    println!("  reach absorb t_abs offset t_rec  hold | sat s  clear mm  track°");
+    println!("  tuck reach absorb t_abs offset t_rec  hold | sat s  clear mm  track°");
     for (l, hold, m) in results.iter().take(5) {
         println!(
-            "  {:5.2} {:6.2} {:5.2} {:6.2} {:5.2} {:5.2} | {:5.2} {:9.1} {:7.1}",
+            "  {:4.2} {:5.2} {:6.2} {:5.2} {:6.2} {:5.2} {:5.2} | {:5.2} {:9.1} {:7.1}",
+            l.tuck_speed,
             l.reach,
             l.absorb,
             l.t_absorb,
@@ -487,11 +499,15 @@ fn tune_landing(
     for f in &now {
         println!("  now fails: {f}");
     }
-    // The 8 least saturated distinct shapes (offset / recovery variants of
-    // one shape behave alike).
+    // Per tuck speed, the 3 least saturated distinct shapes (offset
+    // variants of one shape behave alike).
     let mut shapes: Vec<&(Landing, f64, Multi)> = Vec::new();
     for r in &results {
-        if shapes.len() < 8 && !shapes.iter().any(|q| q.0.reach == r.0.reach && q.0.absorb == r.0.absorb && q.0.t_absorb == r.0.t_absorb) {
+        let same_speed = shapes.iter().filter(|q| q.0.tuck_speed == r.0.tuck_speed).count();
+        let dup = shapes.iter().any(|q| {
+            q.0.tuck_speed == r.0.tuck_speed && q.0.reach == r.0.reach && q.0.absorb == r.0.absorb && q.0.t_absorb == r.0.t_absorb
+        });
+        if same_speed < 3 && !dup {
             shapes.push(r);
         }
     }
@@ -660,6 +676,28 @@ fn main() -> Result<(), String> {
                 m.scores[1].rise * 1e3,
                 m.worst_tracking().to_degrees()
             );
+        }
+        if std::env::args().any(|a| a == "--pareto") {
+            // Height vs robustness over every feasible takeoff.
+            let mut front: Vec<(usize, f64, &Candidate)> = Vec::new();
+            for (c, m) in &ok {
+                let (poses, seq) = build(&models[0], c, name);
+                let mut pass = 0;
+                for cond in &conds {
+                    pass += evaluate_all(&models, &poses, &seq, cond)?.scores.iter().all(|s| s.summary.verdict(criteria).is_empty()) as usize;
+                }
+                front.push((pass, m.rise(), c));
+            }
+            front.sort_by(|a, b| (b.0, b.1).partial_cmp(&(a.0, a.1)).unwrap());
+            println!("  pareto (conditions passed of {} vs clearance):", conds.len());
+            let mut best_rise = f64::NEG_INFINITY;
+            for (pass, rise, c) in &front {
+                if *rise > best_rise {
+                    best_rise = *rise;
+                    println!("    {pass:2}  {:5.1} mm  {c:?}", rise * 1e3);
+                }
+            }
+            continue;
         }
         // Robustness decides among the 6 highest: conditions × both models.
         let mut ranked = Vec::new();
