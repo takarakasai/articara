@@ -24,10 +24,12 @@
 //! 5 ms command delay, torque–speed line, 5 % friction) as nominal, since
 //! namiashi's joints are position servos.
 //!
-//! Two results: `jump_hw` (tracking ≤ 15° — with the torque–speed line
-//! nothing jumps tracking ≤ 10°) and `jump_hw_high` (tracking
+//! Three results: `jump_hw` (tracking ≤ 15° — with the torque–speed line
+//! nothing jumps tracking ≤ 10°), `jump_hw_high` (tracking
 //! ≤ 20° — the push-off saturating the motors, which is normal on hardware,
-//! traded for height).
+//! traded for height) and `jump_hw_safe` (tracking ≤ 20°, the takeoff
+//! passing the most sweep conditions, then the highest of those: the one
+//! to try first on the robot).
 //!
 //! ```bash
 //! cargo xtask run --features mujoco --example jump_tune -- [--write]
@@ -45,7 +47,7 @@
 //! `--pareto` prints, instead of choosing, the trade-off between height
 //! and robustness (conditions passed) over every feasible takeoff.
 //!
-//! `--write` puts both sequences (poses `<sequence>_*`) into the two 3.3 kg
+//! `--write` puts the sequences (poses `<sequence>_*`) into the two 3.3 kg
 //! fixtures, replacing earlier ones, and leaves the original `jump` alone.
 
 use std::collections::BTreeMap;
@@ -231,6 +233,10 @@ fn kind_name(k: InterpolationKind) -> &'static str {
     }
 }
 
+/// The tuned sequences and whether each uses the loose (20°) tracking
+/// criterion: the highest strict, the highest loose, and the most robust.
+const JUMPS: [(&str, bool); 3] = [("jump_hw", false), ("jump_hw_high", true), ("jump_hw_safe", true)];
+
 /// The hardware-faithful models: same robot, the legs' mass placed two ways.
 const MODELS: [&str; 2] = ["namiashi_3p3_hip", "namiashi_3p3_prop"];
 
@@ -289,8 +295,8 @@ fn evaluate_all(models: &[RobotModel], poses: &[NamedPose], seq: &Sequence, cond
     Ok(Multi { scores })
 }
 
-/// Remove a sequence and its `<name>_*` poses from `.misa` text.
-fn strip_sequence(text: &str, name: &str) -> String {
+/// Remove sequence `name` and the poses named in `poses` from `.misa` text.
+fn strip_sequence(text: &str, name: &str, poses: &[String]) -> String {
     let mut out = String::new();
     let mut skip = false;
     let mut block = String::new();
@@ -300,7 +306,7 @@ fn strip_sequence(text: &str, name: &str) -> String {
         }
         block.clear();
     };
-    let pose_prefix = format!("name = \"{name}_");
+    let pose_lines: Vec<String> = poses.iter().map(|p| format!("name = \"{p}\"")).collect();
     let seq_name = format!("name = \"{name}\"");
     let mut in_seq = false;
     for line in text.split_inclusive('\n') {
@@ -317,7 +323,7 @@ fn strip_sequence(text: &str, name: &str) -> String {
         }
         block.push_str(line);
         let t = line.trim();
-        if t.starts_with(&pose_prefix) || (in_seq && t == seq_name) {
+        if (!in_seq && pose_lines.iter().any(|l| l == t)) || (in_seq && t == seq_name) {
             skip = true;
         }
     }
@@ -560,7 +566,7 @@ fn motor_conditions() -> Vec<RunConditions> {
 }
 
 fn check(models: &[RobotModel], strict: &Criteria, loose: &Criteria) -> Result<(), String> {
-    for (name, criteria) in [("jump_hw", strict), ("jump_hw_high", loose)] {
+    for (name, criteria) in JUMPS.map(|(n, loose_tracking)| (n, if loose_tracking { loose } else { strict })) {
         let seq = models[0].sequences.iter().find(|s| s.name == name).ok_or(format!("no {name}"))?.clone();
         println!("{name} (tracking ≤ {:.0}°):", criteria.max_tracking.to_degrees());
         for cond in motor_conditions() {
@@ -609,11 +615,13 @@ fn main() -> Result<(), String> {
 
     let mut chosen = Vec::new();
     if std::env::args().any(|a| a == "--land") {
-        for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose)] {
-            let seq = models[0].sequences.iter().find(|s| s.name == name).ok_or(format!("no {name}"))?.clone();
+        for (name, criteria) in JUMPS.map(|(n, loose_tracking)| (n, if loose_tracking { &loose } else { &strict })) {
+            let Some(seq) = models[0].sequences.iter().find(|s| s.name == name).cloned() else {
+                println!("\nno {name} in the fixtures: run the full search");
+                continue;
+            };
             let base: Vec<NamedPose> = models[0].poses.iter().filter(|p| seq.steps.iter().any(|s| s.pose_name == p.name)).cloned().collect();
-            // Kept as is when nothing better: both are rewritten together, since
-            // stripping `jump_hw` also drops the `jump_hw_high_*` poses.
+            // Kept as is when nothing better.
             let new = tune_landing(&models, name, &base, &seq, criteria, &nominal, &conds)?;
             chosen.push(new.unwrap_or((base, seq)));
         }
@@ -652,7 +660,7 @@ fn main() -> Result<(), String> {
         }
     }
 
-    for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose)] {
+    for (name, criteria) in JUMPS.map(|(n, loose_tracking)| (n, if loose_tracking { &loose } else { &strict })) {
         let mut ok: Vec<&(Candidate, Multi)> = results.iter().filter(|(_, m)| m.passes(criteria)).collect();
         ok.sort_by(|a, b| b.1.rise().total_cmp(&a.1.rise()));
         println!(
@@ -699,9 +707,10 @@ fn main() -> Result<(), String> {
             }
             continue;
         }
-        // Robustness decides among the 6 highest: conditions × both models.
+        // Robustness decides among the 6 highest: conditions × both models;
+        // jump_hw_safe is the most robust of all, then the highest.
         let mut ranked = Vec::new();
-        for (c, m) in ok.iter().take(6) {
+        for (c, m) in ok.iter().take(if name == "jump_hw_safe" { usize::MAX } else { 6 }) {
             let (poses, seq) = build(&models[0], c, name);
             let mut pass = 0;
             let mut lines = Vec::new();
@@ -743,8 +752,23 @@ fn write(chosen: &[(Vec<NamedPose>, Sequence)]) -> Result<(), String> {
         for m in MODELS {
             let path = fixture(m);
             let mut text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let old = RobotModel::from_misa(&path)?;
+            let rewritten = |n: &str| chosen.iter().any(|c| c.1.name == n);
+            // Poses still used by sequences that are not rewritten stay.
+            let kept: Vec<&str> =
+                old.sequences.iter().filter(|s| !rewritten(&s.name)).flat_map(|s| s.steps.iter().map(|st| st.pose_name.as_str())).collect();
             for (poses, seq) in chosen {
-                text = strip_sequence(&text, &seq.name);
+                let mut stale: Vec<String> = old
+                    .sequences
+                    .iter()
+                    .filter(|s| s.name == seq.name)
+                    .flat_map(|s| s.steps.iter().map(|st| st.pose_name.clone()))
+                    .filter(|p| !kept.contains(&p.as_str()))
+                    .collect();
+                stale.extend(poses.iter().map(|p| p.name.clone()));
+                stale.sort();
+                stale.dedup();
+                text = strip_sequence(&text, &seq.name, &stale);
                 text = insert_sequence(&text, poses, seq)?;
             }
             std::fs::write(&path, &text).map_err(|e| e.to_string())?;
@@ -755,14 +779,6 @@ fn write(chosen: &[(Vec<NamedPose>, Sequence)]) -> Result<(), String> {
                 }
             }
             println!("wrote {} to {}", chosen.iter().map(|c| c.1.name.as_str()).collect::<Vec<_>>().join(", "), path.display());
-        }
-        // The CAD model's jump_hw was tuned on the wrong robot: drop it.
-        let cad = fixture("namiashi");
-        let text = std::fs::read_to_string(&cad).map_err(|e| e.to_string())?;
-        let stripped = strip_sequence(&text, "jump_hw");
-        if stripped != text {
-            std::fs::write(&cad, stripped).map_err(|e| e.to_string())?;
-            println!("removed jump_hw from {}", cad.display());
         }
     }
     Ok(())
