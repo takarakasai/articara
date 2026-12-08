@@ -2060,6 +2060,86 @@ duration = 1.0
 kind = "QuinticSmooth"
 
 [pose.angles]
+FL_calf_joint = -1.56
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.78
+FR_calf_joint = -1.56
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.78
+RL_calf_joint = -1.56
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.78
+RR_calf_joint = -1.56
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.78
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_high_land"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.0
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.5
+FR_calf_joint = -1.0
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.5
+RL_calf_joint = -1.0
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.5
+RR_calf_joint = -1.0
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.5
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_safe_crouch"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.8199999999999998
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.9099999999999999
+FR_calf_joint = -1.8199999999999998
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.9099999999999999
+RL_calf_joint = -1.8199999999999998
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.9099999999999999
+RR_calf_joint = -1.8199999999999998
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.9099999999999999
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_safe_extend"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -0.5980000000000001
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.29900000000000004
+FR_calf_joint = -0.5980000000000001
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.29900000000000004
+RL_calf_joint = -0.5980000000000001
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.29900000000000004
+RR_calf_joint = -0.5980000000000001
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.29900000000000004
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_safe_tuck"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
 FL_calf_joint = -1.3
 FL_hip_joint = 0.0
 FL_thigh_joint = 0.65
@@ -2075,7 +2155,47 @@ RR_thigh_joint = 0.65
 arm_pitch_joint = 0.0
 
 [[pose]]
-name = "jump_hw_high_land"
+name = "jump_hw_safe_reach"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.3
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.65
+FR_calf_joint = -1.3
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.65
+RL_calf_joint = -1.3
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.65
+RR_calf_joint = -1.3
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.65
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_safe_absorb"
+duration = 1.0
+kind = "QuinticSmooth"
+
+[pose.angles]
+FL_calf_joint = -1.56
+FL_hip_joint = 0.0
+FL_thigh_joint = 0.78
+FR_calf_joint = -1.56
+FR_hip_joint = 0.0
+FR_thigh_joint = 0.78
+RL_calf_joint = -1.56
+RL_hip_joint = 0.0
+RL_thigh_joint = 0.78
+RR_calf_joint = -1.56
+RR_hip_joint = 0.0
+RR_thigh_joint = 0.78
+arm_pitch_joint = 0.0
+
+[[pose]]
+name = "jump_hw_safe_land"
 duration = 1.0
 kind = "QuinticSmooth"
 
@@ -2165,7 +2285,7 @@ kind = "CubicSmooth"
 
 [[sequence.steps]]
 pose_name = "jump_hw_high_tuck"
-duration = 0.07639930441081554
+duration = 0.1018657392144207
 kind = "QuinticSmooth"
 
 [[sequence.steps]]
@@ -2175,11 +2295,54 @@ kind = "QuinticSmooth"
 
 [[sequence.steps]]
 pose_name = "jump_hw_high_absorb"
-duration = 0.1
+duration = 0.06
 kind = "CubicSmooth"
 
 [[sequence.steps]]
 pose_name = "jump_hw_high_land"
+duration = 0.6
+kind = "QuinticSmooth"
+
+[[sequence]]
+name = "jump_hw_safe"
+
+[[sequence.steps]]
+pose_name = "jump_hw_safe_crouch"
+duration = 0.6
+kind = "QuinticSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_safe_crouch"
+duration = 0.3
+kind = "Linear"
+
+[[sequence.steps]]
+pose_name = "jump_hw_safe_extend"
+duration = 0.3
+kind = "Linear"
+
+[[sequence.steps]]
+pose_name = "jump_hw_safe_tuck"
+duration = 0.07639930441081554
+kind = "QuinticSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_safe_reach"
+duration = 0.05
+kind = "QuinticSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_safe_reach"
+duration = 0.013600695589149947
+kind = "Linear"
+
+[[sequence.steps]]
+pose_name = "jump_hw_safe_absorb"
+duration = 0.2
+kind = "CubicSmooth"
+
+[[sequence.steps]]
+pose_name = "jump_hw_safe_land"
 duration = 0.6
 kind = "QuinticSmooth"
 

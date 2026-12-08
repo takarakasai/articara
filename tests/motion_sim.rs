@@ -132,11 +132,11 @@ fn export_with_recorded_feedforward_from_a_mujoco_run() {
     assert!(rows.iter().all(|r| r[col].abs() <= effort * 1.001));
 }
 
-/// `jump_hw` / `jump_hw_high` are `jump` tuned for the real robot by
+/// `jump_hw` / `jump_hw_high` / `jump_hw_safe` are `jump` tuned for the real robot by
 /// `examples/jump_tune.rs`, on the 3.3 kg hardware models (both mass
 /// distributions) driven by typical on-board-PD servos: within every
 /// joint's range and velocity in plan, and passing the criteria (tracking
-/// ≤ 15° / ≤ 20°) in MuJoCo — where the original fails.
+/// ≤ 15° / ≤ 20° / ≤ 20°) in MuJoCo — where the original fails.
 #[test]
 fn jump_hw_is_feasible_on_the_real_robot_where_jump_is_not() {
     use articara::motion_run::Criteria;
@@ -155,7 +155,7 @@ fn jump_hw_is_feasible_on_the_real_robot_where_jump_is_not() {
         };
         let strict = Criteria { max_tracking: 15f64.to_radians(), ..Criteria::default() };
         let loose = Criteria { max_tracking: 20f64.to_radians(), ..Criteria::default() };
-        for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose)] {
+        for (name, criteria) in [("jump_hw", &strict), ("jump_hw_high", &loose), ("jump_hw_safe", &loose)] {
             let (plan_issues, verdict, saturated) = check(name, criteria);
             assert_eq!(plan_issues, 0, "{fixture} {name}");
             assert!(verdict.is_empty(), "{fixture} {name}: {verdict:?}");
